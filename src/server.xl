@@ -3,7 +3,7 @@
 // the client's first cipher suite it supports (for TLS 1.2 one that matches the key type: ECDSA suites for an EC
 // key, RSA suites for an RSA key), its first group among X25519MLKEM768 (TLS 1.3), x25519, P-256 and P-384, and a signature scheme for the key
 // (`pickScheme`). A TLS 1.3 client whose key shares are all for groups the server does not have
-// gets a HelloRetryRequest for the first group in its list that the server has. No resumption.
+// gets a HelloRetryRequest for the first group in its list that the server has.
 // A TLS 1.2 ClientHello carrying TLS_FALLBACK_SCSV while TLS 1.3 is allowed is a downgrade (RFC 7507 section 3).
 from "std/sys" import sysMap, sysUnmap
 from "std/str" import fromParts
@@ -12,14 +12,16 @@ from "truststore" import coversHost
 from "x509/cert" import Cert, parse, KEY_RSA, KEY_EC_P384
 from "conn" import TlsConn, TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_VERSION, TLS_ERR_MEMORY
 from "conn" import TLS_ERR_UNSUPPORTED, TLS_ERR_CREDENTIALS, TLS_ERR_ALPN, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
-from "conn" import refuse, ALERT_ILLEGAL_PARAMETER
+from "conn" import refuse, ALERT_ILLEGAL_PARAMETER, ALERT_MISSING_EXTENSION
 from "conn" import TlsTransport, connReset, connOpenOver, setSuite, isSuite13, isSuite12, suiteEcdsa
 from "credentials" import TlsCredentials
 from "keys" import trInit, trUpdate
 from "record" import fail
 from "handshake" import Hs, ServerHs, HS_BUF, GROUP_P256, GROUP_P384, nextHs, groupKnown, groupKnown13, SHARE_MAX, boundary, protocolsFit, chooseProtocol
 from "sign" import pickScheme
-from "server13" import server13, retry13
+from "std/crypto/ct" import secureZero
+from "session" import TICKET_ROOM
+from "server13" import server13, retry13, resume13
 from "server12" import server12
 from "wire" import get16, get24, copyBytes, ctEq, extensionsSound, Seen, firstTime
 
@@ -150,6 +152,33 @@ fn readShares(c: *TlsConn, s: *ServerHs, e: *u8, el: usize) -> i32 {
     return at == el ? TLS_OK : TLS_ERR_PROTOCOL
 }
 
+/// Reads the pre_shared_key extension `e[0..el]` at `at` of the message: identities<7..2^16-1> of (ticket<1..2^16-1>, age), then
+/// binders<33..2^16-1> of 32 to 255 bytes, one for each identity (RFC 8446 section 4.2.11).
+fn readTickets(c: *TlsConn, s: *ServerHs, e: *u8, el: usize, at: usize) -> i32 {
+    if el < 2 || 2 + get16(e) + 2 > el { return TLS_ERR_PROTOCOL }
+    local end = 2 + get16(e)
+    local p: usize = 2
+    local count: usize = 0
+    while p < end {
+        if p + 2 > end || get16(&e[p]) == 0 || p + 2 + get16(&e[p]) + 4 > end { return TLS_ERR_PROTOCOL }
+        p += 2 + get16(&e[p]) + 4
+        count++
+    }
+    if count == 0 || end + 2 + get16(&e[end]) != el { return TLS_ERR_PROTOCOL }
+    p = end + 2
+    local binders: usize = 0
+    while p < el {
+        if e[p] < 32 || p + 1 + e[p] as usize > el { return TLS_ERR_PROTOCOL }
+        p += 1 + e[p] as usize
+        binders++
+    }
+    if binders != count { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
+    s.tickets = &e[2]
+    s.ticketsLen = end - 2
+    s.bindersAt = at + end
+    return TLS_OK
+}
+
 /// Parses the ClientHello `body[0..blen]` and chooses version, suite, group and signature scheme.
 fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, blen: usize) -> i32 {
     if blen < 2 + 32 + 1 { return TLS_ERR_PROTOCOL }
@@ -189,6 +218,15 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
     s.ems = false
     s.reneg = false
     s.pointFormats = false
+    s.status = false
+    s.dhe = false
+    s.tickets = nil
+    s.ticketsLen = 0
+    local modes = false
+    local psk: *u8 = nil
+    local pskLen: usize = 0
+    local pskAt: usize = 0
+    local pskLast = false
     if at < blen {
         if at + 2 > blen { return TLS_ERR_PROTOCOL }
         local extEnd = at + 2 + get16(&body[at])
@@ -215,6 +253,18 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
                 if r != TLS_OK { return r }
             } else if et == 42 {
                 s.early = true                                   // early_data (section 4.2.10)
+            } else if et == 45 {
+                // psk_key_exchange_modes: a one-byte length, then modes (section 4.2.9)
+                if el < 2 || 1 + (e[0] as usize) != el { return TLS_ERR_PROTOCOL }
+                modes = true
+                for j in 1..el { if e[j] == 1 { s.dhe = true } }
+            } else if et == 41 {
+                psk = e                                          // read below: supported_versions may follow it
+                pskLen = el
+                pskAt = 4 + at
+                pskLast = at + el == extEnd
+            } else if et == 5 {
+                s.status = el >= 5 && e[0] == 1                  // status_request for OCSP (RFC 6066 section 8)
             } else if et == 47 {
                 if !authoritiesSound(e, el) { return TLS_ERR_PROTOCOL }      // checked, not used
             } else if et == 13 || et == 10 {
@@ -257,6 +307,12 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
     local w: Wants = Wants { v13: false, suites: suites, suitesLen: csLen, schemes: sa, schemesLen: saLen, groups: groups, groupsLen: gLen }
     if svSeen && offers13 && cfg.maxVersion >= TLS_1_3 {
         if methodCount != 1 { return refuse(c, ALERT_ILLEGAL_PARAMETER) }      // exactly the null method (RFC 8446 section 4.1.2)
+        if psk != nil {
+            if !pskLast { return refuse(c, ALERT_ILLEGAL_PARAMETER) }          // section 4.2.11
+            local r = readTickets(c, s, psk, pskLen, pskAt)
+            if r != TLS_OK { return r }
+        }
+        if s.tickets != nil && !modes { return refuse(c, ALERT_MISSING_EXTENSION) }        // section 4.2.9
         local pick: usize = 0
         i = 0
         while i < csLen && pick == 0 {
@@ -294,6 +350,10 @@ fn serverHandshake(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig) -> i32 {
     if r != TLS_OK { return r }
     trInit(&h.th)
     h.th.alg = c.hashAlg
+    if c.version == TLS_1_3 && s.shareLen > 0 {
+        r = resume13(c, h, cfg, &s, m)
+        if r != TLS_OK { return r }
+    }
     trUpdate(&h.th, m, h.msgLen)
     if c.version == TLS_1_3 && s.early { c.skipEarly = MAX_SKIPPED }
     if c.version == TLS_1_3 && s.shareLen == 0 {
@@ -315,6 +375,8 @@ fn serverHandshake(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig) -> i32 {
            !ctEq(&again.random[0], &s.random[0], 32) {
             return TLS_ERR_PROTOCOL
         }
+        r = resume13(c, h, cfg, &again, m)
+        if r != TLS_OK { return r }
         trUpdate(&h.th, m, h.msgLen)
         again.retried = true
         return server13(c, h, cfg, &again)
@@ -342,14 +404,16 @@ export fn serverStart(c: *TlsConn, cfg: *TlsServerConfig) -> i32 {
     if cfg.credentials.isEmpty() { return fail(c, TLS_ERR_CREDENTIALS) }
     if !protocolsFit(&cfg.protocols) { return fail(c, TLS_ERR_ALPN) }
     local hs: Hs = Hs { }
-    hs.buf = sysMap(HS_BUF * 2) as *u8
+    hs.buf = sysMap(HS_BUF * 2 + TICKET_ROOM) as *u8
     if hs.buf == nil { return fail(c, TLS_ERR_MEMORY) }
     hs.out = &hs.buf[HS_BUF]
+    hs.ticket = &hs.buf[HS_BUF * 2]
     hs.len = 0
     hs.pos = 0
     hs.ccsOk = false
     local r = serverHandshake(c, &hs, cfg)
-    sysUnmap(hs.buf as *void, HS_BUF * 2)
+    secureZero(hs.ticket, TICKET_ROOM)                            // an opened ticket holds its key
+    sysUnmap(hs.buf as *void, HS_BUF * 2 + TICKET_ROOM)
     if r == TLS_ERR_DOWNGRADE { return fail(c, r, 86) }            // inappropriate_fallback (RFC 7507 section 3)
     return r != TLS_OK ? fail(c, r) : TLS_OK
 }

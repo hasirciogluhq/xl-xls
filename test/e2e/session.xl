@@ -1,0 +1,276 @@
+// Resumed sessions and revoked certificates between our client and our server, one connection per step. What matters most is when a session
+// must not go on: each such step is followed by nothing but the full handshake, or by the refusal it would have ended in.
+from "std" import Vec, IpAddr, String, threadStart, threadJoin, ipv4, println
+from "std/str" import fromParts
+from "std/encoding/pem" import pemNext
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsCredentials, TlsClientConfig, TlsServerConfig, TlsSession, TlsTicketKeys, RootStore
+from "github.com/hasirciogluhq/xl-xls" import RevocationList, TLS_OK, TLS_1_2, TLS_1_3, TLS_ERR_ALERT, TLS_ERR_CERT, TLS_ERR_FINISHED
+from "github.com/hasirciogluhq/xl-xls" import tlsLoadCredentialsPem, tlsSetStaple, tlsConnectAddrsWith, tlsHandshakeWith, tlsRead, tlsWrite, tlsClose
+from "github.com/hasirciogluhq/xl-xls" import tlsProtocol, tlsPeerCertificate, tlsListen
+from "github.com/hasirciogluhq/xl-xls/x509/path" import TRUST_REVOKED, TRUST_NO_STATUS
+from "std/sys" import sysTcpAccept, sysLocalAddr, sysClose, sysWouldBlock
+import * from "../unit/x509/revoked"
+
+global failures: i32
+global listener: i32
+global port: u16
+
+/// What the server saw of the last connection.
+global served: i32
+global servedAlert: u8
+global servedTrust: i32
+global servedResumed: bool
+global servedPeer: usize
+
+fn serve(p: *void) {
+    local fd = sysTcpAccept(listener)
+    while sysWouldBlock(fd as i64) { fd = sysTcpAccept(listener) }
+    local c: TlsConn = TlsConn { }
+    served = tlsHandshakeWith(fd, p as *TlsServerConfig, &c)
+    servedAlert = c.alert
+    servedTrust = c.trust
+    servedResumed = c.resumed
+    servedPeer = 0
+    if served != TLS_OK { return }
+    servedPeer = tlsPeerCertificate(&c).length()
+    local b: [u8; 4] = [0; 4]
+    if tlsRead(&c, &b[0], 4) == 4 { tlsWrite(&c, &b[0], 4) }
+    tlsClose(&c)
+}
+
+/// The last connection as the client saw it.
+class Step {
+    result: i32
+    resumed: bool
+    trust: i32
+    alert: u8
+    version: u16
+    protocol: String
+    peer: usize
+
+    fn init(self, host: *u8, cfg: *TlsClientConfig, s: *TlsServerConfig) {
+        local server = threadStart(serve, s as *void)
+        local addrs = Vec<IpAddr>()
+        addrs.push(ipv4(0x7F000001))
+        local c: TlsConn = TlsConn { }
+        self.protocol = String()
+        self.peer = 0
+        self.result = tlsConnectAddrsWith(&c, &addrs, port, host, cfg)
+        if self.result == TLS_OK {
+            self.protocol = tlsProtocol(&c)
+            self.peer = tlsPeerCertificate(&c).length()
+            local b: [u8; 4] = [0; 4]
+            tlsWrite(&c, "ping", 4)
+            local n = tlsRead(&c, &b[0], 4)
+            if n != 4 { self.result = n < 0 ? n as i32 : -100 }
+        }
+        self.resumed = c.resumed
+        self.trust = c.trust
+        self.alert = c.alert
+        self.version = c.version
+        tlsClose(&c)
+        threadJoin(server)
+    }
+
+    fn full(self) -> bool { return self.result == TLS_OK && served == TLS_OK && !self.resumed && !servedResumed }
+    fn again(self) -> bool { return self.result == TLS_OK && served == TLS_OK && self.resumed && servedResumed }
+}
+
+fn check(ok: bool, what: str, s: *Step) {
+    if ok { return }
+    println("FAIL {}: client {} trust {} alert {} resumed {}; server {} trust {} alert {} resumed {}", what, s.result, s.trust, s.alert, s.resumed,
+            served, servedTrust, servedAlert, servedResumed)
+    failures++
+}
+
+fn load(cr: *TlsCredentials, cert: str, key: str) {
+    if tlsLoadCredentialsPem(cr, cert.ptr, cert.len, key.ptr, key.len) != TLS_OK {
+        println("FAIL: credentials")
+        failures++
+    }
+}
+
+fn staple(cr: *TlsCredentials, pem: str) {
+    local room: [u8; 4096] = [0; 4096]
+    local at: usize = 0
+    local n = pemNext(pem.ptr, pem.len as usize, &at, "OCSP RESPONSE", &room[0], 4096)
+    if tlsSetStaple(cr, &room[0], n) != TLS_OK { failures++ }
+}
+
+fn sessions(roots: *RootStore, own: *TlsCredentials) {
+    local keys = TlsTicketKeys()
+    local s = TlsServerConfig(own)
+    s.tickets = &keys
+    s.protocols.push(String("h2"))
+    local session = TlsSession()
+    local c = TlsClientConfig()
+    c.roots = roots
+    c.session = &session
+    c.protocols.push(String("h2"))
+
+    local first = Step("localhost", &c, &s)
+    check(first.full() && session.ready(), "the first connection", &first)
+    local size = first.peer
+    for i in 0..3 {
+        local next = Step("localhost", &c, &s)
+        check(next.again() && session.ready(), "the next ones", &next)
+        check(next.protocol.equals("h2") && next.peer == size && size > 0, "their protocol and certificate", &next)
+    }
+
+    keys.rotate()
+    local rotated = Step("localhost", &c, &s)
+    check(rotated.again(), "after one new ticket key", &rotated)
+    keys.rotate()
+    keys.rotate()
+    local late = Step("localhost", &c, &s)
+    check(late.full(), "after two", &late)
+
+    // a wrong key for a good ticket is an attack, not a reason for a full handshake
+    session.key[0] ^= 1
+    local wrong = Step("localhost", &c, &s)
+    check(wrong.result == TLS_ERR_ALERT && wrong.alert == 51 && served == TLS_ERR_FINISHED, "a wrong key", &wrong)
+    local after = Step("localhost", &c, &s)
+    check(after.full(), "the ticket is gone after a failure", &after)
+
+    // what the certificate proved is checked again
+    local none = RootStore()
+    c.roots = &none
+    local distrust = Step("localhost", &c, &s)
+    check(distrust.result == TLS_ERR_CERT, "roots that changed", &distrust)
+    c.roots = roots
+    Step("localhost", &c, &s)
+    local other = Step("other.example", &c, &s)
+    check(other.result == TLS_ERR_CERT, "another host", &other)
+    Step("localhost", &c, &s)
+    c.maxVersion = TLS_1_2
+    local old = Step("localhost", &c, &s)
+    check(old.full() && old.version == TLS_1_2 && !session.ready(), "TLS 1.2", &old)
+    c.maxVersion = TLS_1_3
+
+    Step("localhost", &c, &s)
+    s.tickets = nil
+    local plain = Step("localhost", &c, &s)
+    check(plain.full() && !session.ready(), "a server without tickets", &plain)
+    s.tickets = &keys
+    c.session = nil
+    local forgetful = Step("localhost", &c, &s)
+    check(forgetful.full(), "a client without a session", &forgetful)
+}
+
+fn clients(roots: *RootStore, own: *TlsCredentials) {
+    local aliceCred: TlsCredentials = TlsCredentials { }
+    local bobCred: TlsCredentials = TlsCredentials { }
+    load(&aliceCred, alice, aliceKey)
+    load(&bobCred, bob, bobKey)
+    local keys = TlsTicketKeys()
+    local s = TlsServerConfig(own)
+    s.tickets = &keys
+    s.clientRoots = roots
+    local session = TlsSession()
+    local c = TlsClientConfig()
+    c.roots = roots
+    c.session = &session
+    c.credentials = &bobCred
+    local first = Step("localhost", &c, &s)
+    check(first.full() && servedPeer == bobCred.listLen - 5, "a client with a certificate", &first)
+    local next = Step("localhost", &c, &s)
+    check(next.again() && servedPeer == bobCred.listLen - 5, "it is known again", &next)
+
+    c.credentials = &aliceCred
+    local changed = Step("localhost", &c, &s)
+    check(changed.full() && servedPeer == aliceCred.listLen - 5, "another certificate", &changed)
+
+    c.credentials = &bobCred
+    Step("localhost", &c, &s)
+    local list = RevocationList()
+    if list.addPem(crlListed) != 1 { failures++ }
+    s.revocation = &list
+    local revoked = Step("localhost", &c, &s)
+    check(revoked.result == TLS_ERR_ALERT && revoked.alert == 44 && servedTrust == TRUST_REVOKED && !servedResumed, "revoked since", &revoked)
+    c.credentials = &aliceCred
+    local fine = Step("localhost", &c, &s)
+    check(fine.full(), "not revoked", &fine)
+
+    // a session without a certificate does not get into a server that wants one
+    local open = TlsServerConfig(own)
+    open.tickets = &keys
+    c.credentials = nil
+    session.clear()
+    Step("localhost", &c, &open)
+    local stranger = Step("localhost", &c, &s)
+    check(stranger.result == TLS_ERR_ALERT && stranger.alert == 116 && !servedResumed, "a session without a certificate", &stranger)
+}
+
+fn revocations(version: u16, roots: *RootStore, own: *TlsCredentials) {
+    local goneCred: TlsCredentials = TlsCredentials { }
+    local promiseCred: TlsCredentials = TlsCredentials { }
+    load(&goneCred, gone, goneKey)
+    load(&promiseCred, promise, promiseKey)
+    local s = TlsServerConfig(own)
+    local c = TlsClientConfig()
+    c.maxVersion = version
+    c.roots = roots
+    staple(own, ocspGood)
+    local quiet = Step("localhost", &c, &s)
+    check(quiet.full(), "a client that does not ask", &quiet)
+    local list = RevocationList()
+    list.required = true
+    c.revocation = &list
+    local good = Step("localhost", &c, &s)
+    check(good.full() && good.version == version, "a stapled response", &good)
+    tlsSetStaple(own, nil, 0)
+    local silent = Step("localhost", &c, &s)
+    check(silent.result == TLS_ERR_CERT && silent.trust == TRUST_NO_STATUS && servedAlert == 46, "none, but required", &silent)
+    list.required = false
+    local loose = Step("localhost", &c, &s)
+    check(loose.full(), "none, not required", &loose)
+
+    local bad = TlsServerConfig(&goneCred)
+    local unseen = Step("localhost", &c, &bad)
+    check(unseen.full(), "revoked, and nothing says so", &unseen)
+    staple(&goneCred, ocspRevoked)
+    local told = Step("localhost", &c, &bad)
+    check(told.result == TLS_ERR_CERT && told.trust == TRUST_REVOKED && servedAlert == 44, "revoked by its staple", &told)
+    tlsSetStaple(&goneCred, nil, 0)
+    list.addPem(crlListed)
+    local listed = Step("localhost", &c, &bad)
+    check(listed.result == TLS_ERR_CERT && listed.trust == TRUST_REVOKED && servedAlert == 44, "revoked by a list", &listed)
+
+    local promised = TlsServerConfig(&promiseCred)
+    local broken = Step("localhost", &c, &promised)
+    check(broken.result == TLS_ERR_CERT && broken.trust == TRUST_NO_STATUS, "a promise that is not kept", &broken)
+    staple(&promiseCred, ocspKept)
+    local kept = Step("localhost", &c, &promised)
+    check(kept.full(), "and one that is", &kept)
+
+    if version != TLS_1_3 { return }
+    // a client that learns of a revocation does not go on with its session
+    local keys = TlsTicketKeys()
+    local session = TlsSession()
+    bad.tickets = &keys
+    c.session = &session
+    c.revocation = nil
+    Step("localhost", &c, &bad)
+    local before = Step("localhost", &c, &bad)
+    check(before.again() && session.ready(), "before the list", &before)
+    c.revocation = &list
+    local since = Step("localhost", &c, &bad)
+    check(since.result == TLS_ERR_CERT && since.trust == TRUST_REVOKED, "revoked since the session", &since)
+}
+
+@entry fn main() -> i32 {
+    listener = tlsListen(0x7F000001, 0)
+    local ip = ipv4(0)
+    port = sysLocalAddr(listener, &ip) as u16
+    local roots = RootStore()
+    if roots.addPem(ca) != 1 { failures++ }
+    local own: TlsCredentials = TlsCredentials { }
+    load(&own, server, serverKey)
+    sessions(&roots, &own)
+    clients(&roots, &own)
+    revocations(TLS_1_3, &roots, &own)
+    revocations(TLS_1_2, &roots, &own)
+    sysClose(listener)
+    if failures == 0 { println("session ok") }
+    return failures
+}

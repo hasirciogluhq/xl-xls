@@ -7,20 +7,21 @@
 //            number (RFC 5288 section 3); ChaCha20-Poly1305 sends none and XORs like TLS 1.3 (RFC 7905 section 2).
 // `sealRecord` and `openRecord` do the cryptography on a buffer and are what the unit suite exercises; the
 // send/receive functions add the socket, or the `TlsTransport` of a layered connection.
-from "std/sys" import sysUnmap
+from "std/sys" import sysMap, sysUnmap
 #if os != "none"
 from "std/sys" import sysClose, sysRead, sysShutdownWrite, sysSetRecvTimeout, sysClockNanos
 from "wire" import writeAll, readFull
 #endif
 from "std/crypto/cipher/chacha20poly1305" import aeadSeal, aeadOpen
 from "std/crypto/cipher/aesgcm" import aesGcmSeal, aesGcmOpen
-from "conn" import TlsConn, REC_BUF, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_AEAD, TLS_1_3, TLS_1_2
+from "conn" import TlsConn, REC_BUF, PART_BUF, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_AEAD, TLS_1_3, TLS_1_2
 from "conn" import suiteChacha, TLS_ERR_VERSION, TLS_ERR_UNSUPPORTED, TLS_ERR_CREDENTIALS, TLS_ERR_SIGNATURE, TLS_ERR_FINISHED
 from "conn" import TLS_ERR_RETRY, TLS_ERR_ALPN, TLS_ERR_CERT, TLS_ERR_ENTROPY, TLS_ERR_CLOCK, TLS_ERR_MEMORY
 from "conn" import refuse, ALERT_UNEXPECTED_MESSAGE, ALERT_RECORD_OVERFLOW, ALERT_ILLEGAL_PARAMETER, ALERT_NO_RENEGOTIATION
-from "x509/path" import TRUST_EXPIRED, TRUST_NO_ROOTS, TRUST_UNKNOWN_ISSUER, TRUST_PURPOSE, TRUST_EMPTY_CHAIN
+from "x509/path" import TRUST_EXPIRED, TRUST_NO_ROOTS, TRUST_UNKNOWN_ISSUER, TRUST_PURPOSE, TRUST_EMPTY_CHAIN, TRUST_REVOKED, TRUST_NO_STATUS
+from "std/crypto/ct" import secureZero
 from "std/crypto/hash/digest" import DIGEST_SHA384
-from "keys" import nextSecret13, trafficKeys13
+from "keys" import nextSecret13, trafficKeys13, ticketKey13
 from "wire" import emit, emit16, emitBytes, get16, get24, copyBytes, extensionsSound
 
 define MAX_FRAGMENT = 16384
@@ -268,6 +269,8 @@ fn certificateAlert(c: *TlsConn) -> u8 {
         case TRUST_NO_ROOTS { return 48 }                        // unknown_ca
         case TRUST_UNKNOWN_ISSUER { return 48 }
         case TRUST_PURPOSE { return 43 }                         // unsupported_certificate
+        case TRUST_REVOKED { return 44 }                         // certificate_revoked
+        case TRUST_NO_STATUS { return 46 }                       // certificate_unknown
         case TRUST_EMPTY_CHAIN { return c.version == TLS_1_3 ? 116 : 40 }     // certificate_required, new in TLS 1.3
         default { return 42 }                                    // bad_certificate
     }
@@ -358,7 +361,7 @@ fn rekeyWrite(c: *TlsConn) {
 }
 
 /// Whether the NewSessionTicket body `b[0..n]` is well formed (RFC 8446 section 4.6.1): lifetime, age_add, nonce<0..255>,
-/// ticket<1..2^16-1>, extensions. Tickets are not used, but a peer that sends broken ones is refused.
+/// ticket<1..2^16-1>, extensions.
 export fn ticketSound(b: *u8, n: usize) -> bool {
     if n < 9 { return false }
     local at = 9 + b[8] as usize
@@ -379,35 +382,60 @@ export fn ticketSound(b: *u8, n: usize) -> bool {
     return true
 }
 
-/// Post-handshake messages of a handshake record: TLS 1.3 KeyUpdate is honored and the NewSessionTicket of a server ignored; nothing
-/// else may come (RFC 8446 section 4.6). TLS 1.2 renegotiation (HelloRequest, a new ClientHello) is refused with no_renegotiation
-/// (RFC 5746 sections 4.2 and 4.4), which ends the connection.
+/// Keeps the sound NewSessionTicket body `b` for the next connection, when the program wants that. The last one of a connection counts.
+fn keepTicket(c: *TlsConn, b: *u8) {
+    if c.session == nil || c.session.turn != c.turn { return }
+    local key: [u8; 48] = [0; 48]
+    ticketKey13(c.hashAlg, &c.resumption[0], &b[9], b[8] as usize, &key[0])
+    c.session.keep(b, &key[0], c.hashAlg == DIGEST_SHA384 ? 48 : 32, c.hashAlg)
+    secureZero(&key[0], 48)
+}
+
+/// Post-handshake messages of a handshake record: TLS 1.3 KeyUpdate is honored and the NewSessionTicket of a server kept; nothing
+/// else may come (RFC 8446 section 4.6). A message may be split over records (section 5.1): what is there of it waits in `c.part`.
+/// TLS 1.2 renegotiation (HelloRequest, a new ClientHello) is refused with no_renegotiation (RFC 5746 sections 4.2 and 4.4), which
+/// ends the connection.
 fn postHandshake(c: *TlsConn, rl: usize) -> i32 {
     if rl == 0 { return TLS_OK }
     if c.version == TLS_1_2 { return refuse(c, ALERT_NO_RENEGOTIATION) }
+    local b = &c.rec[5]
+    local n = rl
+    if c.partLen > 0 {
+        if c.partLen + rl > PART_BUF { return TLS_ERR_PROTOCOL }
+        copyBytes(&c.part[c.partLen], b, rl)
+        b = c.part
+        n = c.partLen + rl
+    }
     local p: usize = 0
-    if rl < 4 { return TLS_ERR_PROTOCOL }
-    while p + 4 <= rl {
-        local mt = c.rec[5 + p]
-        local ml = get24(&c.rec[5 + p + 1])
-        if p + 4 + ml > rl { return TLS_ERR_PROTOCOL }
+    while p < n {
+        local mt = b[p]
+        if mt != 24 && (mt != 4 || c.server) { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
+        if p + 4 > n || p + 4 + get24(&b[p + 1]) > n { break }
+        local ml = get24(&b[p + 1])
+        local body = &b[p + 4]
         if mt == 24 {
             if ml != 1 { return TLS_ERR_PROTOCOL }
-            if c.rec[5 + p + 4] > 1 { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
+            if body[0] > 1 { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
             // the keys change here, so the record must end here (section 5.1)
-            if p + 5 != rl { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
+            if p + 5 != n { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
             c.updates++
             if c.updates > MAX_UPDATES { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
-            if c.rec[5 + p + 4] == 1 { c.updateDue = true }
+            if body[0] == 1 { c.updateDue = true }
             rekeyRead(c)
-        } else if mt == 4 && !c.server {
-            if !ticketSound(&c.rec[5 + p + 4], ml) { return TLS_ERR_PROTOCOL }
         } else {
-            return refuse(c, ALERT_UNEXPECTED_MESSAGE)
+            if !ticketSound(body, ml) { return TLS_ERR_PROTOCOL }
+            keepTicket(c, body)
         }
         p += 4 + ml
     }
-    return p == rl ? TLS_OK : TLS_ERR_PROTOCOL
+    if p < n && c.part == nil {
+        c.part = sysMap(PART_BUF) as *u8
+        if c.part == nil { return TLS_ERR_MEMORY }
+    }
+    // Forward, byte by byte: the rest may lie in `c.part` itself.
+    for i in 0 as usize..n - p { c.part[i] = b[p + i] }
+    c.partLen = n - p
+    return TLS_OK
 }
 
 /// Reads the next application-data record into `c.plain`; handles alerts and post-handshake messages. Returns 1 for
@@ -421,6 +449,8 @@ fn nextData(c: *TlsConn) -> i32 {
             c.eof = true
             return e == TLS_ERR_IO ? 0 : e                       // a bare TCP close is the end of the stream
         }
+        // nothing may come between the records of one message (RFC 8446 section 5.1); an alert ends the connection anyway
+        if c.partLen > 0 && typ != 22 && typ != 21 { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
         if typ == 23 {
             c.plain = &c.rec[5]
             c.plainLen = rl
@@ -488,6 +518,11 @@ export fn tlsClose(c: *TlsConn) {
     if c.peer != nil { sysUnmap(c.peer as *void, c.peerLen) }
     c.peer = nil
     c.peerLen = 0
+    if c.part != nil { sysUnmap(c.part as *void, PART_BUF) }
+    c.part = nil
+    c.partLen = 0
+    c.session = nil
+    secureZero(&c.resumption[0], 48)
     c.rec = nil
     c.out = nil
     c.plain = nil

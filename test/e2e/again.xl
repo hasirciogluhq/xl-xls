@@ -1,0 +1,93 @@
+// Resumption and OCSP stapling with OpenSSL as the peer; the data comes from test/unit/x509/revoked.xl.
+//   client   connects to `openssl s_server` until a session is resumed, and insists on a stapled response
+//   server   (peerServer) serves two connections of `openssl s_client`; the second has to be a resumption, with TLS 1.3
+from "std" import println, Vec, IpAddr, ipv4, fromC
+from "std/encoding/pem" import pemNext
+from "std/sys" import sysTcpAccept, sysClose, sysWouldBlock
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsCredentials, TlsClientConfig, TlsServerConfig, TlsSession, TlsTicketKeys, RootStore
+from "github.com/hasirciogluhq/xl-xls" import RevocationList, TLS_OK, TLS_1_2, TLS_1_3, tlsErrorText, tlsLoadCredentialsPem, tlsSetStaple
+from "github.com/hasirciogluhq/xl-xls" import tlsConnectAddrsWith, tlsHandshakeWith, tlsListen, tlsRead, tlsWrite, tlsClose
+from "../unit/x509/revoked" import ca, server as serverCert, serverKey, ocspGood
+
+#ifdef tls12
+define VERSION = TLS_1_2
+#else
+define VERSION = TLS_1_3
+#endif
+
+fn fail(what: str, r: i32) -> i32 {
+    println("FAIL {}: {}", what, fromC(tlsErrorText(r)))
+    return 1
+}
+
+fn client() -> i32 {
+    local roots = RootStore()
+    roots.addPem(ca)
+    local list = RevocationList()
+    list.required = true
+    local session = TlsSession()
+    local cfg = TlsClientConfig()
+    cfg.maxVersion = VERSION
+    cfg.roots = &roots
+    cfg.revocation = &list
+    cfg.session = &session
+    local addrs = Vec<IpAddr>()
+    addrs.push(ipv4(0x7F000001))
+    for i in 0..3 {
+        local c: TlsConn = TlsConn { }
+        local r = tlsConnectAddrsWith(&c, &addrs, tlsPort as u16, "localhost", &cfg)
+        if r != TLS_OK { return fail("connect", r) }
+        if c.resumed != (i > 0 && VERSION == TLS_1_3) { return fail("resumption", TLS_OK) }
+        tlsWrite(&c, "GET / HTTP/1.0\r\n\r\n", 18)
+        local b: [u8; 4096] = [0; 4096]
+        local total: isize = 0
+        while true {
+            local n = tlsRead(&c, &b[0], 4096)
+            if n < 0 { return fail("read", n as i32) }
+            if n == 0 { break }
+            total += n
+        }
+        tlsClose(&c)
+        if total == 0 { return fail("no answer", TLS_OK) }
+    }
+    println("again ok")
+    return 0
+}
+
+fn server() -> i32 {
+    local own: TlsCredentials = TlsCredentials { }
+    local r = tlsLoadCredentialsPem(&own, serverCert.ptr, serverCert.len, serverKey.ptr, serverKey.len)
+    if r != TLS_OK { return fail("credentials", r) }
+    local der: [u8; 4096] = [0; 4096]
+    local at: usize = 0
+    tlsSetStaple(&own, &der[0], pemNext(ocspGood.ptr, ocspGood.len as usize, &at, "OCSP RESPONSE", &der[0], 4096))
+    local keys = TlsTicketKeys()
+    local cfg = TlsServerConfig(&own)
+    cfg.maxVersion = VERSION
+    cfg.tickets = &keys
+    local listener = tlsListen(0x7F000001, tlsPort as u16)
+    println("ACCEPT")
+    for i in 0..2 {
+        local c: TlsConn = TlsConn { }
+        local fd = sysTcpAccept(listener)
+        while sysWouldBlock(fd as i64) { fd = sysTcpAccept(listener) }
+        r = tlsHandshakeWith(fd, &cfg, &c)
+        if r != TLS_OK { return fail("accept", r) }
+        if c.resumed != (i > 0 && VERSION == TLS_1_3) { return fail("resumption", TLS_OK) }
+        local b: [u8; 64] = [0; 64]
+        local n = tlsRead(&c, &b[0], 64)
+        if n <= 0 { return fail("read", n as i32) }
+        tlsWrite(&c, &b[0], n as usize)
+        tlsClose(&c)
+    }
+    sysClose(listener)
+    return 0
+}
+
+@entry fn main() -> i32 {
+#ifdef peerServer
+    return server()
+#else
+    return client()
+#endif
+}

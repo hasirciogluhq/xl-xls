@@ -5,6 +5,8 @@
 // until the runner closes. Exit status: 0 when all went well, 1 with the error on standard error, 89 for a flag the package has no
 // counterpart for, which the runner counts as "not implemented".
 //
+// With `-resume-count` it does so several times, and every connection after the first has to resume the session.
+//
 // Certificates are always validated here, unlike in the shim of BoringSSL: the root comes with `-trust-cert`, the name is "test".
 from "std" import String, Vec, IpAddr, eprint, println, format, fromC
 from "std/io/fs" import fsReadAllString
@@ -14,6 +16,7 @@ from "std/str/num" import toI64
 from "std/str/str" import fromParts
 from "std/sys" import sysTcpSocket, sysConnect, sysRead, sysWrite, sysClose, sysExit, sysSetRecvTimeout, sysShutdownWrite
 from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsCredentials, TlsTransport, TlsClientConfig, TlsServerConfig, RootStore
+from "github.com/hasirciogluhq/xl-xls" import TlsSession, TlsTicketKeys, RevocationList
 from "github.com/hasirciogluhq/xl-xls" import TLS_OK, TLS_1_2, TLS_1_3, tlsLoadCredentials, tlsClientOverWith, tlsServerOverWith
 from "github.com/hasirciogluhq/xl-xls" import tlsRead, tlsWrite, tlsClose, tlsErrorText, tlsProtocol, tlsServerName, trustErrorText
 
@@ -63,8 +66,18 @@ class Options {
     expectGroup: i64
     expectProtocol: String
     expectName: String
+    resumeCount: i64         // connections after the first
+    tickets: bool
+    expectNoSession: bool    // the client has no ticket at the end
+    expectMiss: bool         // a connection after the first makes a full handshake all the same
+    asksStatus: bool
 
     fn init(self) {
+        self.resumeCount = 0
+        self.tickets = true
+        self.expectNoSession = false
+        self.expectMiss = false
+        self.asksStatus = false
         self.port = 0
         self.id = 0
         self.v6 = false
@@ -133,12 +146,32 @@ fn readProtocols(list: *String, to: *Vec<String>) {
     }
 }
 
-fn parse(args: *Vec<String>) -> Options {
-    local o = Options()
+/// The options of the first connection, or with `resume` of those after it. A flag that starts with "-on-initial-" or "-on-resume-" is for
+/// one of them alone; "-on-retry-" is for early data, which does not exist here.
+fn parse(args: *Vec<String>, resume: bool) -> Options {
+    local mine = Options()
+    local others = Options()
     local i: usize = 1
     while i < args.length() {
         local flag = args.get(i).clone()
-        if flag.equals("-port") {
+        local o = &mine
+        local initial = flag.startsWith("-on-initial-")
+        if initial || flag.startsWith("-on-resume-") || flag.startsWith("-on-retry-") {
+            if flag.startsWith("-on-retry-") || initial == resume { o = &others }
+            local prefix: usize = initial ? 11 : flag.startsWith("-on-retry-") ? 9 : 10
+            flag = flag.slice(prefix, flag.length() - prefix)
+        }
+        if flag.equals("-resume-count") {
+            o.resumeCount = number(args, &i)
+        } else if flag.equals("-no-ticket") {
+            o.tickets = false
+        } else if flag.equals("-expect-no-session") {
+            o.expectNoSession = true
+        } else if flag.equals("-expect-session-miss") {
+            o.expectMiss = true
+        } else if flag.equals("-enable-ocsp-stapling") {
+            o.asksStatus = true
+        } else if flag.equals("-port") {
             o.port = number(args, &i)
         } else if flag.equals("-shim-id") {
             o.id = number(args, &i)
@@ -194,6 +227,7 @@ fn parse(args: *Vec<String>) -> Options {
         }
         i++
     }
+    local o = mine
     if o.minVersion > o.maxVersion { unimplemented("versions before TLS 1.2") }
     if o.certs.length() != o.keys.length() { unimplemented("a certificate without a key") }
     if !o.server && o.certs.length() > 1 { unimplemented("several certificates of a client") }
@@ -204,8 +238,7 @@ fn parse(args: *Vec<String>) -> Options {
 /// Flags that change nothing here: what they turn off does not exist, what they expect always holds, or they pick another way to call
 /// the API of BoringSSL.
 fn accepted(flag: *String) -> bool {
-    return flag.equals("-no-tls11") || flag.equals("-no-tls1") || flag.equals("-no-ssl3") || flag.equals("-no-ticket") ||
-        flag.equals("-expect-no-session") || flag.equals("-async") || flag.equals("-implicit-handshake") ||
+    return flag.equals("-no-tls11") || flag.equals("-no-tls1") || flag.equals("-no-ssl3") || flag.equals("-async") || flag.equals("-implicit-handshake") ||
         flag.equals("-new-x509-credential")
 }
 
@@ -254,10 +287,24 @@ fn talk(c: *TlsConn, o: *Options) {
         println("No")
         return 0
     }
-    local o = parse(&args)
-    local roots = RootStore()
-    if o.trust.length() > 0 { roots.addPem(fsReadAllString(o.trust.cstr()).asStr()) }
+    local first = parse(&args, false)
+    local later = parse(&args, true)
+    local own = load(&first)
+    local ownLater = sameFiles(&first, &later) ? own.clone() : load(&later)
+    local session = TlsSession()
+    local keys = TlsTicketKeys()
+    connect(&first, &own, &session, &keys, false)
+    for i in 0..first.resumeCount { connect(&later, &ownLater, &session, &keys, true) }
+    return 0
+}
 
+fn sameFiles(a: *Options, b: *Options) -> bool {
+    if a.certs.length() != b.certs.length() { return false }
+    for path, i in a.certs { if !path.equals(b.certs.get(i)) { return false } }
+    return true
+}
+
+fn load(o: *Options) -> Vec<*TlsCredentials> {
     local own = Vec<*TlsCredentials>()
     for path, i in o.certs {
         local one = new TlsCredentials { }
@@ -265,8 +312,16 @@ fn talk(c: *TlsConn, o: *Options) {
         if tlsLoadCredentials(one, path.cstr(), o.keys.get(i).cstr()) != TLS_OK { unimplemented("this kind of key") }
         own.push(one)
     }
+    return own
+}
 
-    local fd = dial(&o)
+/// One connection from the handshake to the end; `again`: not the first of this test.
+fn connect(o: *Options, own: *Vec<*TlsCredentials>, session: *TlsSession, keys: *TlsTicketKeys, again: bool) {
+    local roots = RootStore()
+    if o.trust.length() > 0 { roots.addPem(fsReadAllString(o.trust.cstr()).asStr()) }
+    local revoked = RevocationList()
+
+    local fd = dial(o)
     local wire = Wire(fd)
     local c: TlsConn = TlsConn { }
     local r: i32 = TLS_OK
@@ -274,7 +329,8 @@ fn talk(c: *TlsConn, o: *Options) {
         local cfg = TlsServerConfig()
         cfg.minVersion = o.minVersion as u16
         cfg.maxVersion = o.maxVersion as u16
-        for one in own { cfg.credentials.push(*one) }
+        if o.tickets { cfg.tickets = keys }
+        for one in *own { cfg.credentials.push(*one) }
         for p in o.protocols { cfg.protocols.push(p.clone()) }
         if o.askClient { cfg.clientRoots = &roots }
         cfg.clientRequired = o.requireClient
@@ -284,14 +340,19 @@ fn talk(c: *TlsConn, o: *Options) {
         cfg.minVersion = o.minVersion as u16
         cfg.maxVersion = o.maxVersion as u16
         cfg.roots = &roots
+        if o.tickets { cfg.session = session }
+        if o.asksStatus { cfg.revocation = &revoked }
         if !own.isEmpty() { cfg.credentials = *own.get(0) }
         for p in o.protocols { cfg.protocols.push(p.clone()) }
         r = tlsClientOverWith(&c, &wire, "test", &cfg)
     }
     if r != TLS_OK { failed(explain(&c, r).asStr()) }
-    check(&c, &o)
-    talk(&c, &o)
+    if o.resumeCount > 0 && c.version == TLS_1_2 { unimplemented("resumption of TLS 1.2") }
+    check(&c, o)
+    if c.resumed != (again && !o.expectMiss) { failed(c.resumed ? "resumed" : "not resumed") }
+    talk(&c, o)
     tlsClose(&c)
     sysClose(fd)
-    return 0
+    runner = -1
+    if o.expectNoSession && session.ready() { failed("unexpected session") }
 }

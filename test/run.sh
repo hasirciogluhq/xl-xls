@@ -3,8 +3,9 @@
 #   everywhere      test/unit/*.test.xl; test/e2e/over.xl (TLS over a stream the program brings); test/e2e/client.xl against
 #                   test/e2e/server.xl, with an RSA and an ECDSA certificate, TLS 1.3 and TLS 1.2
 #                   test/e2e/config.xl: ALPN, certificates by name and of clients, alerts
+#                   test/e2e/session.xl: resumed sessions, revoked certificates
 #   with openssl    another implementation as the peer. test/e2e/retry.xl: a server that takes only P-256 or P-384;
-#                   test/e2e/peer.xl: client certificates and ALPN in both roles
+#                   test/e2e/peer.xl: client certificates and ALPN in both roles; test/e2e/again.xl: resumption and OCSP stapling
 #   Linux x86-64    test/e2e/bare/x86_64.xl: client and server in a kernel, booted in QEMU (built only when it is missing)
 #   test/run.sh [xlc] [stdlib dir]        (defaults: $XLC, else `xlc` on PATH; $XLANG_STD)
 set -u
@@ -100,6 +101,40 @@ mutualServer() {  # port version flags...
   return 1
 }
 
+# One text of test/unit/x509/revoked.xl.
+fixture() { printf -- "$(sed -n "s/^export const $1: str = \"\(.*\)\"\$/\1/p" "$root/test/unit/x509/revoked.xl")"; }
+
+# Resumption and OCSP stapling: our client with a server that does both, and our server with a client that does.
+again() {  # port version flags...
+  local port=$1 version=$2 server status; shift 2
+  build "$e2e/again.xl" "./again-$port$exe" -D "tlsPort=$port" "$@" || return 1
+  fixture server >"$port.crt"; fixture serverKey >"$port.key"; fixture ocspGood | sed /---/d | openssl base64 -d >"$port.der"
+  openssl s_server -accept "127.0.0.1:$port" -cert "$port.crt" -key "$port.key" -status_file "$port.der" "$version" -www >"$port.log" 2>&1 &
+  server=$!
+  await "$port.log" ACCEPT && timeout 60 "./again-$port$exe"
+  status=$?
+  kill $server 2>/dev/null
+  [ $status = 0 ] || cat "$port.log"
+  return $status
+}
+
+againServer() {  # port version flags...
+  local port=$1 version=$2 server reused=Reused; shift 2
+  [ "$version" = -tls1_3 ] || reused=New
+  build "$e2e/again.xl" "./again-$port$exe" -D "tlsPort=$port" -D peerServer=1 "$@" || return 1
+  fixture ca >"$port.ca"
+  timeout 60 "./again-$port$exe" >"$port.log" 2>&1 &
+  server=$!
+  await "$port.log" ACCEPT || return 1
+  local common=(-connect "127.0.0.1:$port" -servername localhost -CAfile "$port.ca" -verify_return_error "$version")
+  { echo hello; sleep 1; } | timeout 20 openssl s_client "${common[@]}" -status -sess_out "$port.session" >"$port.first" 2>&1
+  [ "$version" != -tls1_3 ] || common+=(-sess_in "$port.session")
+  { echo hello; sleep 1; } | timeout 20 openssl s_client "${common[@]}" >"$port.second" 2>&1
+  wait $server && grep -q "OCSP Response Status: successful" "$port.first" && grep -q "^$reused, TLS" "$port.second" && return 0
+  cat "$port.log" "$port.first" "$port.second"
+  return 1
+}
+
 kernel() {
   "$xlc" "$e2e/bare/x86_64.xl" -M "std=$std" -M "$package=$root/src" -DfeatureDefaultAllocator=true --target x86_64-unknown-none "$@" \
     -o kernel || return 1
@@ -113,8 +148,9 @@ level() {  # -O0 or -O2, in its own directory; first port
   local o=$1 port=$2
   cd "$work/$o" || return
   local t
-  for t in tls path; do check "unit $t $o" program "$root/test/unit/$t.test.xl" "$t" "$o"; done
+  for t in tls path revocation; do check "unit $t $o" program "$root/test/unit/$t.test.xl" "$t" "$o"; done
   check "configurations $o" program "$e2e/config.xl" config "$o"
+  check "sessions and revocations $o" program "$e2e/session.xl" session "$o"
   check "over a stream $o" program "$e2e/over.xl" over "$o"
   check "client and server, RSA $o" pair rsa "$port" "$o"
   check "client and server, ECDSA $o" pair ec $((port + 1)) "$o" -D tlsEc=1
@@ -127,6 +163,10 @@ level() {  # -O0 or -O2, in its own directory; first port
     check "client certificate, RSA, TLS 1.2 $o" mutual $((port + 7)) -tls1_2 "$o" -D tls12=1 -D rsa=1
     check "client certificate at the server $o" mutualServer $((port + 8)) -tls1_3 "$o"
     check "client certificate at the server, TLS 1.2 $o" mutualServer $((port + 9)) -tls1_2 "$o"
+    check "resumption and a stapled response $o" again $((port + 10)) -tls1_3 "$o"
+    check "a stapled response, TLS 1.2 $o" again $((port + 11)) -tls1_2 "$o" -D tls12=1
+    check "resumption and a stapled response at the server $o" againServer $((port + 12)) -tls1_3 "$o"
+    check "a stapled response at the server, TLS 1.2 $o" againServer $((port + 13)) -tls1_2 "$o" -D tls12=1
   fi
   [ "$(uname -sm)" = "Linux x86_64" ] || return
   if [ -f "$std/sys/bare.xl" ]; then check "kernel $o" kernel "$o"
@@ -135,7 +175,7 @@ level() {  # -O0 or -O2, in its own directory; first port
 
 mkdir "$work/-O0" "$work/-O2"
 level -O0 14433 >"$work/-O0.log" 2>&1 &
-level -O2 14443 >"$work/-O2.log" 2>&1 &
+level -O2 14453 >"$work/-O2.log" 2>&1 &
 wait
 cat "$work/-O0.log" "$work/-O2.log"
 passed=$(cat "$work"/-O?.log | grep -c '^ok ')

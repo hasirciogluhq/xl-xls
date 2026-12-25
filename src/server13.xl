@@ -1,20 +1,25 @@
-// xl-xls/server13: the TLS 1.3 server after the ClientHello (RFC 8446 section 2, full handshake without PSK):
+// xl-xls/server13: the TLS 1.3 server after the ClientHello (RFC 8446 section 2):
 // [HelloRetryRequest and the second ClientHello,] ServerHello, the compatibility ChangeCipherSpec,
 // EncryptedExtensions, [CertificateRequest], Certificate, CertificateVerify and Finished; then the client's [Certificate,
 // CertificateVerify and] Finished. Application keys for writing switch after our Finished, for reading after the
-// client's.
-from "std/sys" import sysRandom
+// client's. A client with a good ticket (`resume13`) gets no certificate and is asked for none; with `TlsServerConfig.tickets` every
+// handshake ends with a new ticket.
+from "std/sys" import sysRandom, sysClockSeconds
 from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_FINISHED, TLS_ERR_ENTROPY
 from "config" import TlsServerConfig
-from "keys" import Schedule13, schedule13, appSecrets13, finished13, trHash, trInit, trUpdate
-from "record" import install13
-from "handshake" import Hs, ServerHs, Kex, HRR_RANDOM, nextHs, sendHs, sendCcs, kexServer, atBoundary, answerProtocol
-from "auth" import Chain, sendCertificate, sendVerify, sendRequest, readClient, checkVerify
-from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, ctEq
+from "keys" import Schedule13, Transcript, schedule13, appSecrets13, resumptionSecret13, ticketKey13, binder13, finished13, trHash, trInit, trUpdate
+from "record" import install13, sendRecord
+from "handshake" import Hs, ServerHs, Kex, HRR_RANDOM, nextHs, sendHs, sendCcs, kexServer, atBoundary, answerName, answerProtocol
+from "session" import TicketState, openTicket, sealTicket, ticketLeft, MAX_PEER
+from "auth" import Chain, sendCertificate, sendVerify, sendRequest, readClient, checkVerify, checkChain, packChain, unpackChain, keepPeer
+from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, get16, get24, copyBytes, ctEq
 
-/// Writes a ServerHello to `tmp` and returns its length: the session id echoed, supported_versions and key_share. A
-/// HelloRetryRequest is the same message with a fixed random and, for `k` nil, only the group in key_share
-/// (RFC 8446 sections 4.1.4 and 4.2.8).
+/// The tickets of one ClientHello that are tried, at most.
+define MAX_TRIED = 4
+
+/// Writes a ServerHello to `tmp` and returns its length: the session id echoed, supported_versions and key_share, and in a resumption
+/// pre_shared_key with the number of the ticket. A HelloRetryRequest is the same message with a fixed random and, for `k` nil, only the
+/// group in key_share (RFC 8446 sections 4.1.4 and 4.2.8).
 fn serverHello(c: *TlsConn, s: *ServerHs, random: *u8, k: *Kex, tmp: *u8) -> usize {
     local n: usize = 0
     emit(tmp, &n, 2)
@@ -36,6 +41,11 @@ fn serverHello(c: *TlsConn, s: *ServerHs, random: *u8, k: *Kex, tmp: *u8) -> usi
     if k != nil {
         emit16(tmp, &n, k.pubLen)
         emitBytes(tmp, &n, &k.pub[0], k.pubLen)
+        if c.resumed {
+            emit16(tmp, &n, 41)
+            emit16(tmp, &n, 2)
+            emit16(tmp, &n, s.chosen)
+        }
     }
     patch16(tmp, extAt, n - extAt - 2)
     patch24(tmp, 1, n - 4)
@@ -57,6 +67,84 @@ export fn retry13(c: *TlsConn, h: *Hs, s: *ServerHs) -> i32 {
     return sendHs(c, h, tmp, n) && sendCcs(c) ? TLS_OK : TLS_ERR_IO
 }
 
+/// Whether the session of the opened ticket `t` may go on: young enough, for this server name and hash, and with a client that would be let
+/// in now as well.
+fn usable(c: *TlsConn, cfg: *TlsServerConfig, t: *TicketState, now: i64) -> bool {
+    if t.hashAlg != c.hashAlg || ticketLeft(t, now) <= 0 || t.nameLen != c.serverNameLen || !ctEq(t.name, &c.serverName[0], t.nameLen) {
+        return false
+    }
+    // A client that was not asked, or had no certificate, is asked again.
+    if (t.peerLen > 0) != (cfg.clientRoots != nil) { return false }
+    if t.peerLen == 0 { return true }
+    local chain: Chain = Chain { }
+    local good = unpackChain(t.peer, t.peerLen, &chain) && checkChain(c, &chain, nil, cfg.clientRoots, cfg.revocation) == TLS_OK
+    c.trust = 0
+    return good
+}
+
+/// Looks for a ticket of ours in the ClientHello `m`, which is not in the transcript yet, and checks that the client knows its key (RFC 8446
+/// section 4.2.11.2). Without a usable one the full handshake follows; a wrong proof for a usable one ends the connection.
+export fn resume13(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs, m: *u8) -> i32 {
+    if cfg.tickets == nil || !s.dhe || s.tickets == nil { return TLS_OK }
+    local now = sysClockSeconds()
+    if now < 0 { return TLS_OK }
+    local at: usize = 0
+    local binderAt: usize = 2                                 // the binders follow each other in the same order as the tickets
+    local i: usize = 0
+    while i < MAX_TRIED && at < s.ticketsLen {
+        local size = get16(&s.tickets[at])
+        local binder = &m[s.bindersAt + binderAt]
+        if openTicket(cfg.tickets, &s.tickets[at + 2], size, h.ticket, &s.state) && usable(c, cfg, &s.state, now) {
+            local fork: Transcript = h.th
+            trUpdate(&fork, m, s.bindersAt)
+            local th: [u8; 48] = [0; 48]
+            local want: [u8; 48] = [0; 48]
+            local hl = trHash(&fork, &th[0])
+            binder13(c.hashAlg, &s.state.key[0], &th[0], &want[0])
+            if binder[0] as usize != hl || !ctEq(&want[0], &binder[1], hl) { return TLS_ERR_FINISHED }
+            s.chosen = i
+            c.resumed = true
+            return s.state.peerLen == 0 ? TLS_OK : keepPeer(c, &s.state.peer[3], get24(s.state.peer))
+        }
+        at += 2 + size + 4
+        binderAt += 1 + binder[0] as usize
+        i++
+    }
+    return TLS_OK
+}
+
+/// Sends a NewSessionTicket (section 4.6.1). It goes back to the full handshake at `s.state.since`, so that resuming again and again
+/// does not make a session live longer. Nobody waits for it: when there can be none, or it does not arrive, nothing is lost.
+fn sendTicket(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) {
+    local now = sysClockSeconds()
+    local add: [u8; 4] = [0; 4]
+    if now < 0 || !sysRandom(&add[0], 4) { return }
+    s.state.hashAlg = c.hashAlg
+    s.state.name = &c.serverName[0]
+    s.state.nameLen = c.serverNameLen
+    local left = ticketLeft(&s.state, now)
+    if left <= 0 { return }
+    // one ticket for a connection, so its nonce is always the same
+    local nonce: [u8; 1] = [0]
+    ticketKey13(c.hashAlg, &c.resumption[0], &nonce[0], 1, &s.state.key[0])
+    local out = h.out
+    local n: usize = 0
+    emit(out, &n, 4)
+    emit24(out, &n, 0)
+    emit16(out, &n, (left as usize) >> 16)
+    emit16(out, &n, (left as usize) & 0xffff)
+    emitBytes(out, &n, &add[0], 4)
+    emit(out, &n, 1)
+    emit(out, &n, nonce[0])
+    local size = sealTicket(cfg.tickets, &s.state, &out[n + 2])
+    if size == 0 { return }
+    emit16(out, &n, size)
+    n += size
+    emit16(out, &n, 0)
+    patch24(out, 1, n - 4)
+    sendRecord(c, 22, out, n)
+}
+
 export fn server13(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> i32 {
     local tmp = h.out
     local k: Kex = Kex { }
@@ -76,7 +164,9 @@ export fn server13(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
     local th: [u8; 48] = [0; 48]
     local hl = trHash(&h.th, &th[0])
     local ks: Schedule13 = Schedule13 { }
-    schedule13(&ks, c.hashAlg, &shared[0], sharedLen, &th[0])
+    local psk: *u8 = nil
+    if c.resumed { psk = &s.state.key[0] }
+    schedule13(&ks, c.hashAlg, psk, &shared[0], sharedLen, &th[0])
     install13(c, &ks.sHs[0], true)
     install13(c, &ks.cHs[0], false)
 
@@ -85,14 +175,18 @@ export fn server13(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
     emit(tmp, &n, 8)
     emit24(tmp, &n, 0)
     emit16(tmp, &n, 0)
+    answerName(tmp, &n, c)
     if c.protocolLen > 0 { answerProtocol(tmp, &n, c) }
     patch16(tmp, 4, n - 6)
     patch24(tmp, 1, n - 4)
     if !sendHs(c, h, tmp, n) { return TLS_ERR_IO }
-    if cfg.clientRoots != nil && !sendRequest(c, h) { return TLS_ERR_IO }
-    if !sendCertificate(c, h, s.credentials) { return TLS_ERR_IO }
-    local r = sendVerify(c, h, s.credentials, s.scheme, true)
-    if r != TLS_OK { return r }
+    local r: i32 = TLS_OK
+    if !c.resumed {
+        if cfg.clientRoots != nil && !sendRequest(c, h) { return TLS_ERR_IO }
+        if !sendCertificate(c, h, s.credentials, s.status) { return TLS_ERR_IO }
+        r = sendVerify(c, h, s.credentials, s.scheme, true)
+        if r != TLS_OK { return r }
+    }
 
     local fin: [u8; 4 + 48] = [0; 4 + 48]
     fin[0] = 20
@@ -114,9 +208,9 @@ export fn server13(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
     local err: i32 = TLS_OK
     local m = nextHs(c, h, &err)
     if m == nil { return err }
-    if cfg.clientRoots != nil {
+    local chain: Chain = Chain { }
+    if cfg.clientRoots != nil && !c.resumed {
         if m[0] != 11 { return TLS_ERR_PROTOCOL }
-        local chain: Chain = Chain { }
         r = readClient(c, m, h.msgLen, &chain, cfg)
         if r != TLS_OK { return r }
         trUpdate(&h.th, m, h.msgLen)
@@ -137,5 +231,17 @@ export fn server13(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
     finished13(c.hashAlg, &ks.cHs[0], &th[0], &want[0])
     if !ctEq(&want[0], &m[4], hl) { return TLS_ERR_FINISHED }
     install13(c, &cAp[0], false)
+
+    if cfg.tickets == nil || !s.dhe { return TLS_OK }
+    trUpdate(&h.th, m, h.msgLen)
+    trHash(&h.th, &th[0])
+    resumptionSecret13(&ks, &th[0], &c.resumption[0])
+    if !c.resumed {
+        s.state.since = sysClockSeconds()
+        s.state.peer = h.ticket
+        s.state.peerLen = packChain(&chain, h.ticket, MAX_PEER)
+        if chain.count > 0 && s.state.peerLen == 0 { return TLS_OK }         // too long for a ticket
+    }
+    sendTicket(c, h, cfg, s)
     return TLS_OK
 }

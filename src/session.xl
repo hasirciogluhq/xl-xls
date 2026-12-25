@@ -1,0 +1,170 @@
+// xl-xls/session: session resumption of TLS 1.3 (RFC 8446 sections 2.2 and 4.6.1). After a full handshake the server hands out a ticket;
+// a client that shows it proves with a pre-shared key that it was there, and neither side signs anything again. The key exchange runs
+// all the same (psk_dhe_ke), so a stolen ticket key opens no recording, and there is no early data, which could be replayed.
+//
+// What a certificate proved is not taken on trust: both sides keep the chain of the other and check it again at every resumption, with the
+// roots, the host name, the clock and the revocations of that moment. A ticket is good for a day after the full handshake it goes back to.
+//
+// TLS 1.2 is not resumed: its tickets would carry the keys of the recorded connection itself.
+from "std/sys" import sysRandom, sysClockSeconds
+from "std/str/string" import String
+from "std/str" import fromParts
+from "std/crypto/ct" import secureZero
+from "std/crypto/cipher/chacha20poly1305" import aeadSeal, aeadOpen
+from "credentials" import TlsCredentials
+from "wire" import emit, emit16, emitBytes, get16, copyBytes
+
+/// How long a ticket of ours lives, in seconds, counted from the full handshake.
+define TICKET_LIFE = 86400
+/// The longest life a client believes in (RFC 8446 section 4.6.1).
+define MAX_LIFE = 604800
+/// The largest ticket a client keeps, and the longest certificate list of a client that a server puts in one.
+define MAX_TICKET = 16384
+export define MAX_PEER = 8192
+
+/// What a client keeps of one server between connections: set it in `TlsClientConfig.session` and use the same one for the next
+/// connection to that server. A ticket is used once; the server sends a new one, which arrives with the first `tlsRead`.
+/// @contract one connection at a time, until its `tlsClose`.
+export class TlsSession {
+    host: String
+    peer: String                         // the certificate list of the server, [u24 length, DER] each
+    staple: String                       // the OCSP response that came with it
+    shown: *TlsCredentials               // our certificate in the full handshake
+    since: i64                           // when that was, seconds since 1970
+    turn: u64                            // counts the connections, so that a late ticket of an earlier one is not mixed in
+    ticket: String                       // empty: none
+    key: [u8; 48]                        // the pre-shared key
+    hashAlg: i32
+    ageAdd: u32
+    got: i64
+    life: i64
+
+    fn init(self) {
+        self.host = String()
+        self.peer = String()
+        self.staple = String()
+        self.shown = nil
+        self.since = 0
+        self.turn = 0
+        self.ticket = String()
+        self.key = [0; 48]
+        self.hashAlg = 0
+        self.ageAdd = 0
+        self.got = 0
+        self.life = 0
+    }
+
+    /// Whether the next connection can be a resumption.
+    fn ready(self) -> bool { return self.ticket.length() > 0 }
+
+    /// Forgets the ticket: the next connection makes a full handshake.
+    fn clear(self) {
+        self.ticket = String()
+        secureZero(&self.key[0], 48)
+    }
+
+    /// Whether the ticket can be shown to `host` now, with `own` as the certificate of this client.
+    fn fits(self, host: str, own: *TlsCredentials, now: i64) -> bool {
+        return self.ready() && now >= self.got && now < self.got + self.life && now >= self.since && now < self.since + MAX_LIFE &&
+            self.shown == own && self.host.asStr() == host
+    }
+
+    /// The age of the ticket as it goes on the wire (section 4.2.11.1). The clock counts seconds, which is enough: only early data needs more.
+    fn age(self, now: i64) -> u32 { return ((now - self.got) as u32) * 1000 + self.ageAdd }
+
+    /// Keeps the NewSessionTicket body `b[0..n]`, which was found sound; `key` is its pre-shared key.
+    fn keep(self, b: *u8, key: *u8, hl: usize, hashAlg: i32) {
+        local now = sysClockSeconds()
+        local at = 9 + b[8] as usize
+        local size = get16(&b[at])
+        local life = ((get16(b) << 16) | get16(&b[2])) as i64
+        if now < 0 || life == 0 || size > MAX_TICKET { return }
+        self.ticket = String(fromParts(&b[at + 2], size))
+        copyBytes(&self.key[0], key, hl)
+        self.hashAlg = hashAlg
+        self.ageAdd = ((get16(&b[4]) << 16) | get16(&b[6])) as u32
+        self.got = now
+        self.life = life < MAX_LIFE ? life : MAX_LIFE
+    }
+
+    fn drop(self) { secureZero(&self.key[0], 48) }
+}
+
+/// The keys a server seals its tickets with: set them in `TlsServerConfig.tickets`. The server itself keeps nothing for a session. They
+/// live in memory only, so tickets end with the process.
+/// @contract `rotate` must not run while a handshake uses the keys.
+export class TlsTicketKeys {
+    now: [u8; 32]
+    before: [u8; 32]
+    ok: bool                             // false without entropy: no tickets are made or taken
+
+    fn init(self) {
+        self.now = [0; 32]
+        self.before = [0; 32]
+        self.ok = sysRandom(&self.now[0], 32) && sysRandom(&self.before[0], 32)
+    }
+
+    /// Makes new keys for new tickets. The last ones still open tickets until the next call, so call it once a day or less often.
+    fn rotate(self) {
+        copyBytes(&self.before[0], &self.now[0], 32)
+        if !sysRandom(&self.now[0], 32) { self.ok = false }
+    }
+
+    fn drop(self) {
+        secureZero(&self.now[0], 32)
+        secureZero(&self.before[0], 32)
+    }
+}
+
+/// What a ticket holds.
+export struct TicketState {
+    hashAlg: i32
+    since: i64
+    key: [u8; 48]
+    name: *u8                // the server name the client asked for
+    nameLen: usize
+    peer: *u8                // the certificate list of the client, [u24 length, DER] each; empty when it was not asked
+    peerLen: usize
+}
+
+/// The bytes a buffer for `sealTicket` needs.
+export define TICKET_ROOM = MAX_PEER + 512
+
+/// Seconds the ticket still has at `now`, 0 or less when it is over.
+export fn ticketLeft(s: *TicketState, now: i64) -> i64 { return now < s.since ? 0 : s.since + TICKET_LIFE - now }
+
+/// Writes the ticket for `s` to `out` (TICKET_ROOM bytes) and returns its length; 0 when there can be none. It is a random nonce of 12
+/// bytes, then the sealed state and its tag.
+export fn sealTicket(k: *TlsTicketKeys, s: *TicketState, out: *u8) -> usize {
+    if !k.ok || s.peerLen > MAX_PEER || s.nameLen > 255 || !sysRandom(out, 12) { return 0 }
+    local n: usize = 12
+    emit(out, &n, s.hashAlg as u8)
+    for i in 0..8 { emit(out, &n, ((s.since as u64) >> ((56 - 8 * i) as u64)) as u8) }
+    emitBytes(out, &n, &s.key[0], 48)
+    emit(out, &n, s.nameLen as u8)
+    emitBytes(out, &n, s.name, s.nameLen)
+    emit16(out, &n, s.peerLen)
+    emitBytes(out, &n, s.peer, s.peerLen)
+    aeadSeal(&k.now[0], out, out, 0, &out[12], n - 12, &out[12], &out[n])
+    return n + 16
+}
+
+/// Opens the ticket `sealed[0..n]` into `room` (TICKET_ROOM bytes); false when it is not one of ours. `s` points into `room`.
+export fn openTicket(k: *TlsTicketKeys, sealed: *u8, n: usize, room: *u8, s: *TicketState) -> bool {
+    if !k.ok || n < 12 + 60 + 16 || n > TICKET_ROOM { return false }
+    copyBytes(room, sealed, n)
+    local t = room
+    local size = n - 28
+    local b = &t[12]
+    if !aeadOpen(&k.now[0], t, t, 0, b, size, &b[size], b) && !aeadOpen(&k.before[0], t, t, 0, b, size, &b[size], b) { return false }
+    s.hashAlg = b[0] as i32
+    s.since = 0
+    for i in 0..8 { s.since = (s.since << 8) | b[1 + i] as i64 }
+    copyBytes(&s.key[0], &b[9], 48)
+    s.nameLen = b[57] as usize
+    if 60 + s.nameLen > size { return false }
+    s.name = &b[58]
+    s.peerLen = get16(&b[58 + s.nameLen])
+    s.peer = &b[60 + s.nameLen]
+    return 60 + s.nameLen + s.peerLen == size
+}

@@ -1,5 +1,5 @@
 // xl-xls/server12: the TLS 1.2 server after the ClientHello, ECDHE only (RFC 5246 section 7.3, RFC 8422):
-//   server   ServerHello, Certificate, ServerKeyExchange (named curve + point, signed), [CertificateRequest], ServerHelloDone
+//   server   ServerHello, Certificate, [CertificateStatus], ServerKeyExchange (named curve + point, signed), [CertificateRequest], ServerHelloDone
 //   client   [Certificate], ClientKeyExchange, [CertificateVerify], ChangeCipherSpec, Finished
 //   server   ChangeCipherSpec, Finished
 // The ServerHello carries an empty session id (no resumption), echoes renegotiation_info, extended_master_secret
@@ -10,8 +10,8 @@ from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_SIGNAT
 from "conn" import TLS_1_3, suiteChacha
 from "config" import TlsServerConfig
 from "keys" import trHash, trUpdate, master12, keyBlock12, finished12
-from "handshake" import Hs, ServerHs, Kex, nextHs, sendHs, sendCcs, kexNew, kexShared, answerProtocol, boundary
-from "auth" import Chain, sendCertificate, sendRequest, readClient, checkVerify
+from "handshake" import Hs, ServerHs, Kex, nextHs, sendHs, sendCcs, kexNew, kexShared, answerName, answerProtocol, boundary
+from "auth" import Chain, sendCertificate, sendStatus, sendRequest, readClient, checkVerify
 from "sign" import signWith
 from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, copyBytes, ctEq
 
@@ -32,7 +32,8 @@ export fn server12(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
     emit(tmp, &n, 0)                                          // no session id: nothing to resume
     emit16(tmp, &n, c.suite as usize)
     emit(tmp, &n, 0)
-    if s.reneg || s.ems || s.pointFormats || c.protocolLen > 0 {
+    local staple = s.status && s.credentials.staple != nil
+    if s.reneg || s.ems || s.pointFormats || staple || c.serverNameLen > 0 || c.protocolLen > 0 {
         local extAt = n
         emit16(tmp, &n, 0)
         if s.reneg {
@@ -50,12 +51,18 @@ export fn server12(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
             emit(tmp, &n, 1)
             emit(tmp, &n, 0)
         }
+        if staple {
+            emit16(tmp, &n, 5)                                // status_request: a CertificateStatus follows the Certificate
+            emit16(tmp, &n, 0)
+        }
+        answerName(tmp, &n, c)
         if c.protocolLen > 0 { answerProtocol(tmp, &n, c) }
         patch16(tmp, extAt, n - extAt - 2)
     }
     patch24(tmp, 1, n - 4)
     if !sendHs(c, h, tmp, n) { return TLS_ERR_IO }
-    if !sendCertificate(c, h, s.credentials) { return TLS_ERR_IO }
+    if !sendCertificate(c, h, s.credentials, false) { return TLS_ERR_IO }
+    if staple && !sendStatus(c, h, s.credentials) { return TLS_ERR_IO }
 
     // ---- ServerKeyExchange: params = curve_type 3 (named_curve) || group || point; the signature covers
     //      client_random || server_random || params (RFC 8422 section 5.4)

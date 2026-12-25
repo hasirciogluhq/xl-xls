@@ -1,0 +1,320 @@
+// xl-xls/x509/revocation: whether the CA has taken a certificate back before its end. Two sources, both signed by the CA:
+//   CRL     the list of revoked certificates (RFC 5280 section 5, https://www.rfc-editor.org/rfc/rfc5280#section-5), which the program
+//           downloads and gives to a `RevocationList`
+//   OCSP    the state of one certificate (RFC 6960, https://www.rfc-editor.org/rfc/rfc6960), which a server staples to its certificate
+//           (RFC 6066 section 8)
+// Nothing is fetched here. A certificate that a source calls revoked is refused. One that no source knows about is refused only when
+// `required` is set, or when it says itself that a stapled response must come (RFC 7633).
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/str" import fromParts
+from "std/encoding/pem" import pemNext
+from "std/crypto/hash/sha1" import sha1
+from "std/crypto/hash/sha256" import sha256
+from "der" import Der, der, part, BOOLEAN, INTEGER, BIT_STRING, OCTET_STRING, OID, SEQUENCE, GENERALIZED_TIME, UTC_TIME
+from "cert" import Cert, parse, time, signatureAlg, verifySignature, signedBy, validAt, USAGE_CRL_SIGN, USAGE_SIGN
+
+export define STATUS_UNKNOWN = 0
+export define STATUS_GOOD = 1
+export define STATUS_REVOKED = 2
+
+define ENUMERATED = 0x0a
+
+/// How far the clocks of a CA and of this machine may be apart, in seconds: a source from the near future counts.
+define SKEW = 300
+
+/// One CRL. The views point into its DER.
+export struct Crl {
+    tbs: str
+    sigAlg: i32
+    sig: str
+    issuer: str
+    thisUpdate: i64
+    nextUpdate: i64
+    entries: str             // SEQUENCE OF { serial, date, extensions }
+    points: str              // the names of its distribution point, when it holds only the certificates that name it
+    partial: bool            // it has a distribution point
+    onlyUsers: bool          // holds no CA certificates
+    onlyCas: bool            // holds only those
+}
+
+/// issuingDistributionPoint (RFC 5280 section 5.2.5). False for lists of some reasons only, of other issuers or of attribute certificates:
+/// what they leave out does not say anything.
+fn distribution(l: *Crl, d: *Der) -> bool {
+    local s = d.enter(SEQUENCE)
+    if s.peek() == 0xa0 {
+        // DistributionPointName: fullName [0] GeneralNames. The other form, relative to the issuer, is never used.
+        local name = s.enter(0xa0)
+        l.points = name.take(0xa0)
+        l.partial = true
+        if !name.done() { return false }
+    }
+    while !s.bad && s.peek() != 0 {
+        local v = s.any()
+        local on = v.body.len == 1 && v.body.ptr[0] != 0
+        if v.tag == 0x81 {
+            l.onlyUsers = on
+        } else if v.tag == 0x82 {
+            l.onlyCas = on
+        } else if v.tag != 0x84 && v.tag != 0x85 || on {
+            return false                                         // onlySomeReasons [3], indirectCRL [4], onlyContainsAttributeCerts [5]
+        }
+    }
+    return s.done()
+}
+
+/// Parses the one CRL in `text`; false when it is malformed or has a critical extension this code does not know, as a delta CRL has.
+export fn parseCrl(l: *Crl, text: str) -> bool {
+    *l = Crl { }
+    local whole = der(text)
+    local list = whole.enter(SEQUENCE)
+    local tbs = list.any()
+    local alg = list.any()
+    l.sig = list.bits()
+    if !list.done() || !whole.done() || tbs.tag != SEQUENCE || alg.tag != SEQUENCE { return false }
+    l.tbs = tbs.whole
+    l.sigAlg = signatureAlg(alg.body)
+    local d = der(tbs.body)
+    if d.peek() == INTEGER { d.any() }                           // version
+    if d.any().whole != alg.whole { return false }
+    local issuer = d.any()
+    local start = d.any()
+    l.issuer = issuer.whole
+    l.thisUpdate = time(&start)
+    // nextUpdate must be there (section 5.1.2.5)
+    if d.peek() != UTC_TIME && d.peek() != GENERALIZED_TIME { return false }
+    local end = d.any()
+    l.nextUpdate = time(&end)
+    if issuer.tag != SEQUENCE || l.thisUpdate < 0 || l.nextUpdate < 0 { return false }
+    l.entries = d.optional(SEQUENCE)
+    if d.peek() == 0xa0 {
+        local field = d.enter(0xa0)
+        local exts = field.enter(SEQUENCE)
+        while !exts.bad && exts.peek() != 0 {
+            local ext = exts.enter(SEQUENCE)
+            local oid = ext.take(OID)
+            local critical = ext.optional(BOOLEAN)
+            local value = der(ext.take(OCTET_STRING))
+            if !ext.done() { return false }
+            if oid == "\x55\x1d\x1c" {
+                if !distribution(l, &value) || !value.done() { return false }
+            } else if critical.len == 1 && critical.ptr[0] != 0 {
+                return false
+            }
+        }
+        if exts.bad || !field.done() { return false }
+    }
+    return d.done() && entriesSound(l.entries)
+}
+
+/// Whether every entry can be read and has no critical extension: that of an indirect CRL would change whose certificate it is.
+fn entriesSound(entries: str) -> bool {
+    local d = der(entries)
+    while d.peek() != 0 {
+        local e = d.enter(SEQUENCE)
+        e.take(INTEGER)
+        e.any()
+        if e.peek() == SEQUENCE {
+            local exts = e.enter(SEQUENCE)
+            while !exts.bad && exts.peek() != 0 {
+                local ext = exts.enter(SEQUENCE)
+                ext.take(OID)
+                local critical = ext.optional(BOOLEAN)
+                ext.take(OCTET_STRING)
+                if !ext.done() || (critical.len == 1 && critical.ptr[0] != 0) { return false }
+            }
+            if exts.bad { return false }
+        }
+        if !e.done() { return false }
+    }
+    return !d.bad
+}
+
+fn listed(l: *Crl, serial: str) -> bool {
+    local d = der(l.entries)
+    while d.peek() != 0 {
+        local e = d.enter(SEQUENCE)
+        if e.take(INTEGER) == serial { return true }
+    }
+    return false
+}
+
+/// Whether one of the names of `list` is among those of the distribution points of `c`.
+fn namesPoint(c: *Cert, list: str) -> bool {
+    local points = der(c.crlPoints)
+    while points.peek() != 0 {
+        local point = points.enter(SEQUENCE)
+        if point.peek() != 0xa0 { continue }
+        local name = point.enter(0xa0)
+        local full = der(name.optional(0xa0))
+        while full.peek() != 0 {
+            local one = full.any()
+            local wanted = der(list)
+            while wanted.peek() != 0 { if wanted.any().whole == one.whole { return true } }
+        }
+    }
+    return false
+}
+
+/// What `l` says about `c`, a certificate of `issuer`. An old list still knows what was revoked, but not what is good.
+fn crlStatus(l: *Crl, c: *Cert, issuer: *Cert, now: i64) -> i32 {
+    if l.issuer != c.issuer || l.thisUpdate > now + SKEW { return STATUS_UNKNOWN }
+    if (l.onlyUsers && c.ca) || (l.onlyCas && !c.ca) || (l.partial && !namesPoint(c, l.points)) { return STATUS_UNKNOWN }
+    if issuer.keyUsage >= 0 && (issuer.keyUsage & USAGE_CRL_SIGN) == 0 { return STATUS_UNKNOWN }
+    if !verifySignature(issuer, l.sigAlg, l.tbs, l.sig) { return STATUS_UNKNOWN }
+    if listed(l, c.serial) { return STATUS_REVOKED }
+    return now <= l.nextUpdate ? STATUS_GOOD : STATUS_UNKNOWN
+}
+
+// ---- OCSP --------------------------------------------------------------------------------------------------------
+
+/// Whether the CertID `d` stands for `c` of `issuer`: hashes of the name and the key of the issuer, and the serial number (RFC 6960
+/// section 4.1.1). The hash is no protection, it only names the issuer: SHA-1 is what RFC 5019 asks for, some use SHA-256.
+fn isAbout(d: *Der, c: *Cert, issuer: *Cert) -> bool {
+    local id = d.enter(SEQUENCE)
+    local alg = id.enter(SEQUENCE)
+    local oid = alg.take(OID)
+    local name = id.take(OCTET_STRING)
+    local key = id.take(OCTET_STRING)
+    local serial = id.take(INTEGER)
+    if !id.done() || serial != c.serial { return false }
+    local a: [u8; 32] = [0; 32]
+    local b: [u8; 32] = [0; 32]
+    local n: usize = 0
+    if oid == "\x2b\x0e\x03\x02\x1a" {
+        n = 20
+        sha1(c.issuer.ptr, c.issuer.len as usize, &a[0])
+        sha1(issuer.keyBits.ptr, issuer.keyBits.len as usize, &b[0])
+    } else if oid == "\x60\x86\x48\x01\x65\x03\x04\x02\x01" {
+        n = 32
+        sha256(c.issuer.ptr, c.issuer.len as usize, &a[0])
+        sha256(issuer.keyBits.ptr, issuer.keyBits.len as usize, &b[0])
+    } else {
+        return false
+    }
+    return name == fromParts(&a[0], n) && key == fromParts(&b[0], n)
+}
+
+/// Whether the response data `tbs` is signed by the CA itself, or by a certificate it made for that (RFC 6960 section 4.2.2.2). The CA has to
+/// have signed that one directly, and it has to be for OCSP.
+fn ocspSigned(tbs: str, alg: i32, sig: str, certs: str, issuer: *Cert, now: i64) -> bool {
+    if verifySignature(issuer, alg, tbs, sig) { return true }
+    local list = der(certs)
+    for i in 0..4 {
+        if list.peek() == 0 { return false }
+        local v = list.any()
+        local by: Cert = Cert { }
+        if !parse(&by, v.whole) || !by.forOcsp || by.unknownCritical || by.issuer != issuer.subject || !validAt(&by, now) { continue }
+        if by.keyUsage >= 0 && (by.keyUsage & USAGE_SIGN) == 0 { continue }
+        if verifySignature(&by, alg, tbs, sig) && signedBy(&by, issuer) { return true }
+    }
+    return false
+}
+
+/// What the OCSPResponse `text` says about `c`, a certificate of `issuer`. STATUS_UNKNOWN for a response that is malformed, not signed as
+/// it must be, about another certificate, or too old.
+export fn ocspStatus(text: str, c: *Cert, issuer: *Cert, now: i64) -> i32 {
+    local whole = der(text)
+    local response = whole.enter(SEQUENCE)
+    if response.take(ENUMERATED) != "\x00" { return STATUS_UNKNOWN }     // successful
+    local field = response.enter(0xa0)
+    local bytes = field.enter(SEQUENCE)
+    if bytes.take(OID) != "\x2b\x06\x01\x05\x05\x07\x30\x01\x01" { return STATUS_UNKNOWN }       // id-pkix-ocsp-basic
+    local inner = der(bytes.take(OCTET_STRING))
+    if !bytes.done() || !field.done() || !response.done() || !whole.done() { return STATUS_UNKNOWN }
+    local basic = inner.enter(SEQUENCE)
+    local tbs = basic.any()
+    local alg = basic.take(SEQUENCE)
+    local sig = basic.bits()
+    local certs = ""
+    if basic.peek() == 0xa0 {
+        local extra = basic.enter(0xa0)
+        certs = extra.take(SEQUENCE)
+        if !extra.done() { return STATUS_UNKNOWN }
+    }
+    if !basic.done() || !inner.done() || tbs.tag != SEQUENCE { return STATUS_UNKNOWN }
+
+    local d = der(tbs.body)
+    d.optional(0xa0)                                             // version
+    d.any()                                                      // responderID: the signature tells
+    d.take(GENERALIZED_TIME)                                     // producedAt
+    local list = d.enter(SEQUENCE)
+    local found = STATUS_UNKNOWN as i32
+    while !list.bad && list.peek() != 0 {
+        local one = list.enter(SEQUENCE)
+        local about = isAbout(&one, c, issuer)
+        local state = one.any()
+        local start = one.any()
+        local since = time(&start)
+        local until: i64 = -1
+        if one.peek() == 0xa0 {
+            local next = one.enter(0xa0)
+            local end = next.any()
+            until = time(&end)
+        }
+        if one.bad || since < 0 { return STATUS_UNKNOWN }
+        if !about || since > now + SKEW { continue }
+        // Without nextUpdate newer information is always to be had (section 4.2.2.1): such a response is worth nothing later.
+        if state.tag == 0xa1 {
+            found = STATUS_REVOKED
+        } else if state.tag == 0x80 && found == STATUS_UNKNOWN && now <= until {
+            found = STATUS_GOOD
+        }
+    }
+    if list.bad || found == STATUS_UNKNOWN { return STATUS_UNKNOWN }
+    return ocspSigned(tbs.whole, signatureAlg(alg), sig, certs, issuer, now) ? found : STATUS_UNKNOWN
+}
+
+// ---- both --------------------------------------------------------------------------------------------------------
+
+/// What a program knows about revoked certificates. It is only read during a handshake, so any number of threads can use the same one;
+/// for newer lists make a new one.
+export class RevocationList {
+    lists: Vec<Crl>
+    texts: Vec<String>       // the DER the `lists` point into
+    /// Refuses a certificate (all but the trust anchor) when neither a CRL nor a stapled response tells that it is good.
+    required: bool
+
+    fn init(self) {
+        self.lists = Vec<Crl>()
+        self.texts = Vec<String>()
+        self.required = false
+    }
+
+    /// Adds one CRL in DER; false when it cannot be used. Its signature is checked when a certificate of its CA comes.
+    fn add(self, text: str) -> bool {
+        local own = String(text)
+        local l: Crl = Crl { }
+        if !parseCrl(&l, own.asStr()) { return false }
+        self.texts.push(own)
+        self.lists.push(l)
+        return true
+    }
+
+    /// Adds every "X509 CRL" block of the PEM `text` that can be used, and returns how many.
+    fn addPem(self, text: str) -> usize {
+        local cap = text.len as usize * 3 / 4 + 3
+        local room = String()
+        room.reserve(cap)
+        local at: usize = 0
+        local added: usize = 0
+        while true {
+            local n = pemNext(text.ptr, text.len as usize, &at, "X509 CRL", room.ptr, cap)
+            if n == 0 { return added }
+            if self.add(fromParts(room.ptr, n)) { added++ }
+        }
+        return added
+    }
+
+    /// STATUS_* of `c`, a certificate of `issuer`, with the stapled response `staple`, empty when there is none.
+    fn status(self, c: *Cert, issuer: *Cert, staple: str, now: i64) -> i32 {
+        local found: i32 = staple.len == 0 ? STATUS_UNKNOWN : ocspStatus(staple, c, issuer, now)
+        if found == STATUS_REVOKED { return found }
+        for l in self.lists {
+            local s = crlStatus(l, c, issuer, now)
+            if s == STATUS_REVOKED { return s }
+            if s == STATUS_GOOD { found = s }
+        }
+        return found
+    }
+}

@@ -5,16 +5,20 @@
 // A TLS 1.2 ServerHello from a server that also speaks TLS 1.3 is refused through the downgrade sentinel in its
 // random (RFC 8446 section 4.1.3). A server that wants another group says so in a HelloRetryRequest, and the
 // ClientHello is sent again with a share of that group (section 4.1.4).
-from "std/sys" import sysMap, sysUnmap, sysRandom
+from "std/sys" import sysMap, sysUnmap, sysRandom, sysClockSeconds
+from "std/str" import fromParts
+from "std/crypto/hash/digest" import digestLen
 from "config" import TlsClientConfig
+from "session" import TlsSession
+from "auth" import Chain, checkChain, unpackChain
 from "std/net/addr" import parseIp
 from "std/str/str" import fromC
 from "std/str/string" import String
 from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_VERSION, TLS_ERR_ENTROPY, TLS_ERR_MEMORY
 from "conn" import TLS_ERR_RETRY, TLS_ERR_ALPN, TLS_ERR_UNSUPPORTED, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
 from "conn" import refuse, ALERT_UNSUPPORTED_EXTENSION, ALERT_ILLEGAL_PARAMETER
-from "conn" import TlsTransport, connReset, connOpenOver, setSuite, suites13, suites12, isSuite13, isSuite12
-from "keys" import trInit, trUpdate, trHash
+from "conn" import TlsTransport, connReset, connOpenOver, setSuite, suites13, suites12, isSuite13, isSuite12, suiteHash
+from "keys" import Transcript, trInit, trUpdate, trHash, binder13
 from "record" import fail
 from "handshake" import Hs, ClientHs, HS_BUF, GROUP_HYBRID, GROUP_X25519, SHARE_MAX, GROUP_P256, GROUP_P384, HRR_RANDOM, nextHs, sendHs, kexNew, boundary
 from "handshake" import protocolsFit, offerProtocols, readProtocol
@@ -29,7 +33,48 @@ define MAX_COOKIE = 512
 /// The last 8 bytes of a TLS 1.3 server's random when it negotiates TLS 1.2: "DOWNGRD" 01 (RFC 8446 section 4.1.3).
 global DOWNGRADE_12: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
 
-fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, out: *u8) -> usize {
+/// Whether the ticket of the session can be shown: it fits this connection, and the certificates the server had then are trusted now.
+fn canResume(c: *TlsConn, ch: *ClientHs, hostLen: usize) -> bool {
+    local s = ch.cfg.session
+    if ch.cfg.maxVersion < TLS_1_3 || !s.fits(fromParts(ch.host, hostLen), ch.cfg.credentials, sysClockSeconds()) { return false }
+    local chain: Chain = Chain { }
+    local peer = s.peer.asStr()
+    if !unpackChain(peer.ptr, peer.len as usize, &chain) { return false }
+    chain.staple = s.staple.asStr()
+    local good = checkChain(c, &chain, ch.host, ch.cfg.roots, ch.cfg.revocation) == TLS_OK
+    c.trust = 0
+    return good
+}
+
+/// Appends pre_shared_key with the ticket of the session (RFC 8446 section 4.2.11), which is the last extension, and completes the lengths
+/// before it. The binder covers all that stands before the binders, and `th`, what came before this ClientHello.
+fn offerTicket(s: *TlsSession, th: *Transcript, extAt: usize, out: *u8, n: *usize) {
+    local ticket = s.ticket.asStr()
+    local size = ticket.len as usize
+    local hl = digestLen(s.hashAlg)
+    emit16(out, n, 41)
+    emit16(out, n, 2 + 2 + size + 4 + 2 + 1 + hl)
+    emit16(out, n, 2 + size + 4)
+    emit16(out, n, size)
+    emitBytes(out, n, ticket.ptr, size)
+    local age = s.age(sysClockSeconds()) as usize
+    emit16(out, n, (age >> 16) & 0xffff)
+    emit16(out, n, age & 0xffff)
+    local covered = *n
+    emit16(out, n, 1 + hl)
+    emit(out, n, hl as u8)
+    patch16(out, extAt, *n + hl - extAt - 2)
+    patch24(out, 1, *n + hl - 4)
+    local fork: Transcript = *th
+    fork.alg = s.hashAlg
+    trUpdate(&fork, out, covered)
+    local hash: [u8; 48] = [0; 48]
+    trHash(&fork, &hash[0])
+    binder13(s.hashAlg, &s.key[0], &hash[0], &out[*n])
+    *n += hl
+}
+
+fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, th: *Transcript, out: *u8) -> usize {
     local min = ch.cfg.minVersion
     local max = ch.cfg.maxVersion
     local n: usize = 0
@@ -79,6 +124,14 @@ fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, out: *u8) -> usize {
     patch16(out, at, sl + 2)
     patch16(out, at + 2, sl)
     if !ch.cfg.protocols.isEmpty() { offerProtocols(out, &n, &ch.cfg.protocols) }
+    if ch.cfg.revocation != nil {
+        // status_request: an OCSP response, from any responder, without extensions (RFC 6066 section 8)
+        emit16(out, &n, 5)
+        emit16(out, &n, 5)
+        emit(out, &n, 1)
+        emit16(out, &n, 0)
+        emit16(out, &n, 0)
+    }
     if min <= TLS_1_2 {
         // ec_point_formats: uncompressed only (RFC 8422 section 5.1.2)
         emit16(out, &n, 11)
@@ -120,6 +173,17 @@ fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, out: *u8) -> usize {
             emit16(out, &n, ch.cookieLen + 2)
             emit16(out, &n, ch.cookieLen)
             emitBytes(out, &n, ch.cookie, ch.cookieLen)
+        }
+        if ch.cfg.session != nil {
+            // psk_key_exchange_modes: psk_dhe_ke only (RFC 8446 section 4.2.9)
+            emit16(out, &n, 45)
+            emit16(out, &n, 2)
+            emit(out, &n, 1)
+            emit(out, &n, 1)
+        }
+        if ch.offered {
+            offerTicket(ch.cfg.session, th, extAt, out, &n)
+            return n
         }
     }
     patch16(out, extAt, n - extAt - 2)
@@ -200,15 +264,24 @@ fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8)
             at += 4
             // Only what the ClientHello asked for may come back (RFC 8446 section 4.2, RFC 5246 section 7.4.1.4).
             local asked = et == 43 || et == 51 ? max >= TLS_1_3
+                        : et == 41 ? ch.offered
+                        : et == 5 ? ch.cfg.revocation != nil && min <= TLS_1_2
                         : et == 11 || et == 23 || et == 0xff01 ? min <= TLS_1_2
                         : et == 0 ? ch.named
                         : et == 16 ? !ch.cfg.protocols.isEmpty()
                         : et == 10 || et == 13
             if !asked { return refuse(c, ALERT_UNSUPPORTED_EXTENSION) }
-            if et != 43 && et != 51 { older = true }
+            if et != 43 && et != 51 && et != 41 { older = true }
             if et == 43 {
                 if el != 2 { return TLS_ERR_PROTOCOL }
                 version = get16(&body[at])
+            } else if et == 41 {
+                if el != 2 { return TLS_ERR_PROTOCOL }
+                if get16(&body[at]) != 0 { return refuse(c, ALERT_ILLEGAL_PARAMETER) }     // there was one ticket
+                ch.accepted = true
+            } else if et == 5 {
+                if el != 0 { return TLS_ERR_PROTOCOL }
+                ch.stapled = true
             } else if et == 0 {
                 if el != 0 { return TLS_ERR_PROTOCOL }           // the name was used (RFC 6066 section 3)
             } else if et == 11 {
@@ -241,9 +314,12 @@ fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8)
         if !echoed { return TLS_ERR_PROTOCOL }
         if !isSuite13(cs) { return TLS_ERR_UNSUPPORTED }
         if ch.shareLen == 0 || (ch.retried && cs != c.suite as usize) { return TLS_ERR_PROTOCOL }
+        // the key of a ticket belongs to one hash (RFC 8446 section 4.2.11)
+        if ch.accepted && suiteHash(cs) != ch.cfg.session.hashAlg { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
         setSuite(c, TLS_1_3, cs)
         return TLS_OK
     }
+    if ch.accepted { return refuse(c, ALERT_UNSUPPORTED_EXTENSION) }
     if ch.retried { return TLS_ERR_PROTOCOL }
     if legacy != TLS_1_2 || min > TLS_1_2 { return TLS_ERR_VERSION }
     if max >= TLS_1_3 && ctEq(&ch.serverRandom[24], &DOWNGRADE_12[0], 8) { return TLS_ERR_DOWNGRADE }
@@ -259,7 +335,13 @@ fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize) -> i32 {
     if !sysRandom(&ch.random[0], 32) || !sysRandom(&sid[0], 32) { return TLS_ERR_ENTROPY }
     if max >= TLS_1_3 && !kexNew(&ch.x, GROUP_HYBRID) { return TLS_ERR_ENTROPY }
     trInit(&h.th)
-    if !sendHs(c, h, h.out, buildHello(ch, hostLen, &sid[0], h.out)) { return TLS_ERR_IO }
+    if ch.cfg.session != nil {
+        c.session = ch.cfg.session
+        c.session.turn++
+        c.turn = c.session.turn
+        ch.offered = canResume(c, ch, hostLen)
+    }
+    if !sendHs(c, h, h.out, buildHello(ch, hostLen, &sid[0], &h.th, h.out)) { return TLS_ERR_IO }
     local err: i32 = TLS_OK
     local m = nextHs(c, h, &err)
     if m == nil { return err }
@@ -277,7 +359,9 @@ fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize) -> i32 {
         trInit(&h.th)
         trUpdate(&h.th, &first[0], 4 + hl)
         trUpdate(&h.th, m, h.msgLen)
-        if !sendHs(c, h, h.out, buildHello(ch, hostLen, &sid[0], h.out)) { return TLS_ERR_IO }
+        // a ticket for another hash than that of the suite is of no use now (RFC 8446 section 4.1.4)
+        if ch.offered && ch.cfg.session.hashAlg != c.hashAlg { ch.offered = false }
+        if !sendHs(c, h, h.out, buildHello(ch, hostLen, &sid[0], &h.th, h.out)) { return TLS_ERR_IO }
         m = nextHs(c, h, &err)
         if m == nil { return err }
         if m[0] != 2 || (h.msgLen >= 38 && ctEq(&m[6], &HRR_RANDOM[0], 32)) { return TLS_ERR_PROTOCOL }
@@ -332,7 +416,12 @@ export fn clientStart(c: *TlsConn, host: *u8, cfg: *TlsClientConfig) -> i32 {
     local ch: ClientHs = ClientHs { }
     ch.cfg = cfg
     ch.host = host
+    ch.offered = false
+    ch.accepted = false
+    ch.stapled = false
     local r = clientHandshake(c, &hs, &ch, hostLen)
+    // A ticket is shown once, so that nobody can tell from it that two connections come from the same client (RFC 8446 appendix C.4).
+    if cfg.session != nil { cfg.session.clear() }
     sysUnmap(hs.buf as *void, HS_BUF * 2)
     if r == TLS_ERR_DOWNGRADE { return fail(c, r, 47) }            // illegal_parameter (RFC 8446 section 4.1.3)
     return r != TLS_OK ? fail(c, r) : TLS_OK
