@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/hasirciogluhq/xl-xls/compare/v0.3.0...v0.4.0) (2026-12-25)
+
+
+### Features
+
+* resume TLS 1.3 sessions and check revocation (CRL, stapled OCSP) ([950e7c9](https://github.com/hasirciogluhq/xl-xls/commit/950e7c92aa94591770ae2e616fbe6762d5ce07f5))
+
+
+### Bug Fixes
+
+* refuse what BoGo found to be accepted, accept what was refused ([dec059e](https://github.com/hasirciogluhq/xl-xls/commit/dec059e970d8f655c0499ae12e6d7089786cb9ee))
+
 ## [0.3.0](https://github.com/hasirciogluhq/xl-xls/compare/v0.2.0...v0.3.0) (2026-12-25)
 
 
