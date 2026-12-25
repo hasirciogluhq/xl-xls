@@ -1,0 +1,82 @@
+// xl-xls/socket: the client and the server on TCP sockets of their own. The only file of the package that needs an OS as a whole; a
+// program without one uses `tlsClientOver` and `tlsServerOver`.
+#if os != "none"
+from "std/sys" import sysTcpSocket, sysListen, sysTcpAccept, sysClose
+from "std/net/addr" import IpAddr, ipv4
+from "std/net/dns" import dnsResolve, connectAny
+from "std/str/str" import fromC
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_VERSION, TLS_ERR_DNS, TLS_1_2, TLS_1_3, connReset, connOpen
+from "credentials" import TlsCredentials
+from "client" import clientStart
+from "server" import serverStart
+
+/// Connects to the first of `addrs` that accepts on `port` and runs the handshake, verifying the certificate for `host` (the server
+/// name, also sent as SNI unless it is an IP literal), with a protocol version between `min` and `max` (TLS_1_2 or TLS_1_3).
+/// `c.version` and `c.suite` tell what was negotiated. `c` is initialized here; `tlsClose` is safe whether or not this succeeded.
+export fn tlsConnectAddrs(c: *TlsConn, addrs: *Vec<IpAddr>, port: u16, host: *u8, min: u16, max: u16) -> i32 {
+    connReset(c)
+    if min < TLS_1_2 || max > TLS_1_3 || min > max { return TLS_ERR_VERSION }
+    local fd = connectAny(addrs, port)
+    if fd < 0 { return TLS_ERR_IO }
+    local r = connOpen(c, fd)
+    return r != TLS_OK ? r : clientStart(c, host, min, max)
+}
+
+/// `tlsConnectAddrs` to one host-order IPv4 address.
+export fn tlsConnectVersions(c: *TlsConn, ip: u32, port: u16, host: *u8, min: u16, max: u16) -> i32 {
+    local addrs = Vec<IpAddr>()
+    addrs.push(ipv4(ip))
+    return tlsConnectAddrs(c, &addrs, port, host, min, max)
+}
+
+/// `tlsConnectVersions` with TLS 1.2 and TLS 1.3 allowed (1.3 preferred).
+export fn tlsConnect(c: *TlsConn, ip: u32, port: u16, host: *u8) -> i32 {
+    return tlsConnectVersions(c, ip, port, host, TLS_1_2, TLS_1_3)
+}
+
+/// Resolves `host` (a name, or an IPv4 or IPv6 literal without brackets) with `std/net/dns` and connects to the first of its
+/// addresses that accepts, with TLS 1.2 and TLS 1.3 allowed.
+export fn tlsConnectHost(c: *TlsConn, host: *u8, port: u16) -> i32 {
+    connReset(c)
+    local name = String(fromC(host))
+    local addrs = dnsResolve(&name)
+    if addrs.isEmpty() { return TLS_ERR_DNS }
+    return tlsConnectAddrs(c, &addrs, port, host, TLS_1_2, TLS_1_3)
+}
+
+/// `tlsListenIp` on a host-order IPv4 address (`0` = every interface).
+export fn tlsListen(ip: u32, port: u16) -> i32 {
+    local a = ipv4(ip)
+    return tlsListenIp(&a, port)
+}
+
+/// Binds a listening TCP socket on `ip:port` (`::` takes IPv6 and IPv4 clients on every interface). Returns the descriptor for
+/// `tlsAccept`, or -1. Close it with `sys.sysClose`.
+export fn tlsListenIp(ip: *IpAddr, port: u16) -> i32 {
+    local fd = sysTcpSocket(ip.v6)
+    if fd < 0 { return -1 }
+    if sysListen(fd, ip, port) < 0 {
+        sysClose(fd)
+        return -1
+    }
+    return fd
+}
+
+/// Accepts one TCP connection on `listenFd` (from `tlsListen`) and runs the server handshake on it, as `tlsHandshake`.
+export fn tlsAccept(listenFd: i32, cr: *TlsCredentials, c: *TlsConn) -> i32 {
+    connReset(c)
+    local fd = sysTcpAccept(listenFd)
+    return fd < 0 ? TLS_ERR_IO : tlsHandshake(fd, cr, c)
+}
+
+/// Runs the server handshake on the accepted TCP connection `fd`, which belongs to `c` from then on. `c` is initialized
+/// here; on failure it is already closed and a negative TLS_ERR_* is returned. Use `tlsRead` / `tlsWrite` /
+/// `tlsClose` afterwards; `c.version` and `c.suite` tell what was negotiated.
+export fn tlsHandshake(fd: i32, cr: *TlsCredentials, c: *TlsConn) -> i32 {
+    connReset(c)
+    local r = connOpen(c, fd)
+    return r != TLS_OK ? r : serverStart(c, cr)
+}
+#endif

@@ -1,1 +1,110 @@
 # xl-xls
+
+TLS for [xlang](https://github.com/hasirciogluhq/xlang), written in xlang: a client and a server for TLS 1.3 and TLS 1.2, and the
+validation of certificates. No external library is linked.
+
+- **In a program:** on a TCP socket or on any stream you bring, on Linux, macOS and Windows.
+- **In a kernel:** the same code without an OS. The kernel supplies pages, entropy, a clock and the trusted roots.
+
+## Install
+
+```bash
+xl pkg install github.com/hasirciogluhq/xl-xls
+```
+
+## Client
+
+```xlang
+from "std" import println, fromC
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TLS_OK, tlsConnectHost, tlsWrite, tlsRead, tlsClose, tlsErrorText
+
+@entry fn main() -> i32 {
+    local c: TlsConn = TlsConn { }
+    local r = tlsConnectHost(&c, "example.com", 443)
+    if r != TLS_OK {
+        println("{}", fromC(tlsErrorText(r)))
+        return 1
+    }
+    defer tlsClose(&c)
+    local request = "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+    tlsWrite(&c, request.ptr, request.len)
+    local buf: [u8; 4096] = [0; 4096]
+    local n = tlsRead(&c, &buf[0], 4096)
+    println("{} bytes", n)
+    return 0
+}
+```
+
+The certificate chain is checked against the root certificates of the OS, and the name or address against the certificate.
+Nothing turns that off. `trustSetBundlePem` replaces the roots, for a private certificate authority.
+
+## Server
+
+```xlang
+local credentials: TlsCredentials = TlsCredentials { }
+tlsLoadCredentials(&credentials, "server.crt", "server.key")      // PEM files; check the result
+local listener = tlsListen(0, 8443)
+local c: TlsConn = TlsConn { }
+if tlsAccept(listener, &credentials, &c) == TLS_OK {
+    tlsWrite(&c, "hello", 5)
+    tlsClose(&c)
+}
+```
+
+## Any stream
+
+`tlsClientOver` and `tlsServerOver` run on a `TlsTransport`, an interface with `read` and `write`: a connection that starts in plain
+text (STARTTLS, PostgreSQL), the stream of a fiber runtime, memory. `tlsClose` leaves the stream open.
+
+## In a kernel
+
+Give the stdlib what an OS would, set the roots, and use `tlsClientOver` and `tlsServerOver`:
+
+```xlang
+bareSetPages(map, unmap)          // from "std/sys"
+bareSetEntropy(seed)              // without it every handshake fails; nothing is made up
+bareSetClock(now)                 // certificates have dates
+trustSetBundlePem(roots, length)
+```
+
+[test/e2e/bare/x86_64.xl](test/e2e/bare/x86_64.xl) is a whole x86-64 kernel in which a client and a server talk to each other. This
+needs a stdlib with `std/sys/bare` (newer than 1.9.0).
+
+## What is supported
+
+| | |
+| --- | --- |
+| Versions | TLS 1.3 (RFC 8446), TLS 1.2 (RFC 5246); a downgrade is detected |
+| Suites, TLS 1.3 | `CHACHA20_POLY1305_SHA256`, `AES_128_GCM_SHA256`, `AES_256_GCM_SHA384` |
+| Suites, TLS 1.2 | the same ciphers with `ECDHE_ECDSA` and `ECDHE_RSA`; extended master secret |
+| Key exchange | X25519, P-256, P-384; HelloRetryRequest in both roles |
+| Certificates | ECDSA P-256 and P-384, RSA (PSS, and PKCS#1 v1.5 in TLS 1.2) |
+
+Not yet: X25519MLKEM768, client certificates, ALPN, session resumption, Ed25519 certificates, a choice of certificate by server
+name, revocation (OCSP, CRL).
+
+Never: SSL 3, TLS 1.0 and 1.1, RSA key transport, CBC suites, RC4, renegotiation, compression.
+
+## Layout
+
+| File | Content |
+| --- | --- |
+| `src/index.xl`, `src/tls.xl` | the public names |
+| `src/socket.xl` | client and server on TCP sockets |
+| `src/client.xl`, `client13.xl`, `client12.xl` | the client: ClientHello and ServerHello, then each version |
+| `src/server.xl`, `server13.xl`, `server12.xl` | the server, the same way |
+| `src/handshake.xl` | handshake messages, key exchange, certificate lists |
+| `src/record.xl` | records, `tlsRead`, `tlsWrite`, `tlsClose` |
+| `src/keys.xl`, `src/sign.xl` | transcripts and key derivation; signature schemes |
+| `src/conn.xl`, `src/wire.xl`, `src/names.xl` | connection state, result codes and suites; bytes; IANA names |
+| `src/credentials.xl`, `src/truststore.xl` | certificate and key of a server; roots and chain validation |
+
+## Test
+
+```bash
+test/run.sh "$(command -v xlc)" <stdlib dir>
+```
+
+## License
+
+Apache-2.0

@@ -1,0 +1,24 @@
+// The TLS 1.3 client against a server that does not take its first key share (run.sh starts the server on
+// 127.0.0.1:tlsPort with other groups, or with a cookie): the client answers the HelloRetryRequest and the connection works.
+from "std" import println, strlen, fromC
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundlePem, tlsConnect, tlsRead, tlsWrite, tlsClose, tlsErrorText
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TLS_OK, TLS_1_3
+from "tls/fixture" import ecCert
+
+@entry fn main() -> i32 {
+    trustSetBundlePem(ecCert, strlen(ecCert))
+    local c: TlsConn = TlsConn { }
+    local r = tlsConnect(&c, 0x7F000001, tlsPort as u16, "localhost")
+    if r != TLS_OK {
+        println("FAIL: {}", fromC(tlsErrorText(r)))
+        return 1
+    }
+    local request = "GET / HTTP/1.0\r\n\r\n"
+    tlsWrite(&c, request.ptr, request.len)
+    local buf: [u8; 64] = [0; 64]
+    local n = tlsRead(&c, &buf[0], 64)
+    local ok = n > 8 && c.version == TLS_1_3 && buf[0] == b'H' && buf[5] == b'1'
+    tlsClose(&c)
+    println(ok ? "retry ok" : "FAIL: no answer")
+    return ok ? 0 : 1
+}
