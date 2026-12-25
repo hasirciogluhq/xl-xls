@@ -50,6 +50,32 @@ export fn copyBytes(dst: *u8, src: *u8, n: usize) {
     for i in 0..n { dst[i] = src[i] }
 }
 
+/// The 16-bit codes met so far, a bit for each: a list as long as a message allows is checked in one pass.
+export struct Seen {
+    bits: [u8; 8192]
+}
+
+/// Adds `code`; false when it was there already.
+export fn firstTime(s: *Seen, code: usize) -> bool {
+    local bit = (1 << (code & 7)) as u8
+    if (s.bits[code >> 3] & bit) != 0 { return false }
+    s.bits[code >> 3] |= bit
+    return true
+}
+
+/// Whether `b[0..n]` is a list of extensions, each a type and a two-byte length before its body, that ends at `n` and holds no type
+/// twice (RFC 8446 section 4.2, RFC 5246 section 7.4.1.4).
+export fn extensionsSound(b: *u8, n: usize) -> bool {
+    if n == 0 { return true }
+    local seen: Seen = Seen { bits: [0; 8192] }
+    local at: usize = 0
+    while at + 4 <= n {
+        if !firstTime(&seen, get16(&b[at])) { return false }
+        at += 4 + get16(&b[at + 2])
+    }
+    return at == n
+}
+
 export fn ctEq(a: *u8, b: *u8, n: usize) -> bool {
     local diff: u8 = 0
     for i in 0..n { diff |= a[i] ^ b[i] }

@@ -5,35 +5,43 @@
 //            (RFC 7627 section 4), the key block (RFC 5246 section 6.3) and Finished verify_data (section 7.4.9).
 // Nothing here touches the OS: the unit suite `test/unit/tlskeys.test.xl` checks every function.
 from "std/crypto/hash/sha256" import Sha256, sha256Init, sha256Update, sha256Final
-from "std/crypto/hash/sha512" import Sha512, sha384Init, sha512Update, sha512Final
+from "std/crypto/hash/sha512" import Sha512, sha384Init, sha512Init, sha512Update, sha512Final
 from "std/crypto/hash/mac" import hmac
-from "std/crypto/hash/digest" import digest, digestLen, DIGEST_SHA256, DIGEST_SHA384
+from "std/crypto/hash/digest" import digest, digestLen, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512
 from "wire" import copyBytes
 
-/// The running transcript hash. Both hashes run from the first message, because the suite (and with it the hash) is
-/// known only after ServerHello; `alg` names the one that counts.
+/// The running transcript hash. All hashes run from the first message, because the suite (and with it the hash) is
+/// known only after ServerHello; `alg` names the one that counts. No suite has SHA-512: it is there for the signature of a TLS 1.2 client.
 export struct Transcript {
     s256: Sha256
     s384: Sha512
+    s512: Sha512
     alg: i32
 }
 
 export fn trInit(t: *Transcript) {
     sha256Init(&t.s256)
     sha384Init(&t.s384)
+    sha512Init(&t.s512)
     t.alg = DIGEST_SHA256
 }
 
 export fn trUpdate(t: *Transcript, p: *u8, n: usize) {
     sha256Update(&t.s256, p, n)
     sha512Update(&t.s384, p, n)
+    sha512Update(&t.s512, p, n)
 }
 
 /// The hash of everything added so far (the transcript keeps running); returns its length, 32 or 48.
 export fn trHash(t: *Transcript, out: *u8) -> usize { return trHashOf(t, t.alg, out) }
 
-/// `trHash` with DIGEST_SHA256 or DIGEST_SHA384 whatever the suite: a TLS 1.2 client signs with the hash of its signature scheme.
+/// `trHash` with any DIGEST_* of the three, whatever the suite: a TLS 1.2 client signs with the hash of its signature scheme. `out` takes
+/// 64 bytes.
 export fn trHashOf(t: *Transcript, alg: i32, out: *u8) -> usize {
+    if alg == DIGEST_SHA512 {
+        sha512Final(&t.s512, out)
+        return 64
+    }
     if alg == DIGEST_SHA384 {
         sha512Final(&t.s384, out)
         return 48

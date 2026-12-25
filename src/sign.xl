@@ -28,13 +28,10 @@ export fn offerSchemes(out: *u8) -> usize {
     return n
 }
 
-/// The list for the CertificateRequest of TLS 1.2: only schemes on SHA-256 and SHA-384, the hashes the transcript is kept in.
+/// The list for the CertificateRequest of TLS 1.2: all but Ed25519, which signs the messages themselves where only hashes are kept.
 export fn offerSchemes12(out: *u8) -> usize {
     local n: usize = 0
-    for s in OFFERED {
-        local hash = schemeHash(*s as usize)
-        if *s != 0x0807 && (hash == DIGEST_SHA256 || hash == DIGEST_SHA384) { emit16(out, &n, *s as usize) }
-    }
+    for s in OFFERED { if *s != 0x0807 { emit16(out, &n, *s as usize) } }
     return n
 }
 

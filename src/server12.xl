@@ -10,7 +10,7 @@ from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_SIGNAT
 from "conn" import TLS_1_3, suiteChacha
 from "config" import TlsServerConfig
 from "keys" import trHash, trUpdate, master12, keyBlock12, finished12
-from "handshake" import Hs, ServerHs, Kex, nextHs, sendHs, sendCcs, kexNew, kexShared, answerProtocol
+from "handshake" import Hs, ServerHs, Kex, nextHs, sendHs, sendCcs, kexNew, kexShared, answerProtocol, boundary
 from "auth" import Chain, sendCertificate, sendRequest, readClient, checkVerify
 from "sign" import signWith
 from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, copyBytes, ctEq
@@ -132,6 +132,8 @@ export fn server12(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
     trHash(&h.th, &th[0])
     finished12(c.hashAlg, &master[0], true, &th[0], &want[0])
     if !ctEq(&want[0], &m[4], 12) { return TLS_ERR_FINISHED }
+    local end = boundary(c, h)
+    if end != TLS_OK { return end }
     trUpdate(&h.th, m, h.msgLen)
 
     // ---- our ChangeCipherSpec and Finished

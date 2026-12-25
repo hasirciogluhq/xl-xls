@@ -12,15 +12,16 @@ from "std/str/str" import fromC
 from "std/str/string" import String
 from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_VERSION, TLS_ERR_ENTROPY, TLS_ERR_MEMORY
 from "conn" import TLS_ERR_RETRY, TLS_ERR_ALPN, TLS_ERR_UNSUPPORTED, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
+from "conn" import refuse, ALERT_UNSUPPORTED_EXTENSION, ALERT_ILLEGAL_PARAMETER
 from "conn" import TlsTransport, connReset, connOpenOver, setSuite, suites13, suites12, isSuite13, isSuite12
 from "keys" import trInit, trUpdate, trHash
 from "record" import fail
-from "handshake" import Hs, ClientHs, HS_BUF, GROUP_HYBRID, GROUP_X25519, SHARE_MAX, GROUP_P256, GROUP_P384, HRR_RANDOM, nextHs, sendHs, kexNew, atBoundary
+from "handshake" import Hs, ClientHs, HS_BUF, GROUP_HYBRID, GROUP_X25519, SHARE_MAX, GROUP_P256, GROUP_P384, HRR_RANDOM, nextHs, sendHs, kexNew, boundary
 from "handshake" import protocolsFit, offerProtocols, readProtocol
 from "sign" import offerSchemes
 from "client13" import client13
 from "client12" import client12
-from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, get16, copyBytes, ctEq
+from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, get16, copyBytes, ctEq, extensionsSound
 
 /// The longest cookie of a HelloRetryRequest that is sent back.
 define MAX_COOKIE = 512
@@ -36,8 +37,10 @@ fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, out: *u8) -> usize {
     emit24(out, &n, 0)                                        // patched at the end
     emit16(out, &n, 0x0303)                                   // legacy_version
     emitBytes(out, &n, &ch.random[0], 32)
-    emit(out, &n, 32)
-    emitBytes(out, &n, sid, 32)
+    // a session id only for the middleboxes that expect one of TLS 1.3 (RFC 8446 appendix D.4)
+    local sidLen: usize = max >= TLS_1_3 ? 32 : 0
+    emit(out, &n, sidLen as u8)
+    emitBytes(out, &n, sid, sidLen)
     local at = n
     emit16(out, &n, 0)
     if max >= TLS_1_3 { for s in suites13() { emit16(out, &n, *s as usize) } }
@@ -49,7 +52,8 @@ fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, out: *u8) -> usize {
     emit16(out, &n, 0)
     // server_name (RFC 6066 section 3): one host_name entry, and none for an IP literal, which the section forbids there
     local literal = String(fromC(ch.host))
-    if parseIp(&literal).isNone() {
+    ch.named = parseIp(&literal).isNone()
+    if ch.named {
         emit16(out, &n, 0)
         emit16(out, &n, hostLen + 5)
         emit16(out, &n, hostLen + 3)
@@ -130,7 +134,7 @@ fn readRetry(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8, max: 
     if ch.retried || blen < 40 + 32 || body[34] != 32 || !ctEq(&body[35], sid, 32) { return TLS_ERR_PROTOCOL }
     local cs = get16(&body[67])
     local extEnd = 72 + get16(&body[70])
-    if body[69] != 0 || extEnd != blen { return TLS_ERR_PROTOCOL }
+    if body[69] != 0 || extEnd != blen || !extensionsSound(&body[72], blen - 72) { return TLS_ERR_PROTOCOL }
     if !isSuite13(cs) { return TLS_ERR_UNSUPPORTED }
     local version: usize = 0
     local group: usize = 0
@@ -151,6 +155,8 @@ fn readRetry(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8, max: 
             if el - 2 > MAX_COOKIE { return TLS_ERR_RETRY }
             ch.cookie = &body[at + 2]
             ch.cookieLen = el - 2
+        } else {
+            return refuse(c, ALERT_UNSUPPORTED_EXTENSION)
         }
         at += el
     }
@@ -180,21 +186,37 @@ fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8)
     if body[at + 2] != 0 { return TLS_ERR_PROTOCOL }        // compression must be null
     at += 3
     local version: usize = 0
+    local older = false                                       // an extension that only a TLS 1.2 ServerHello may have
     ch.shareLen = 0
     ch.ems = false
     if at < blen {
         if at + 2 > blen { return TLS_ERR_PROTOCOL }
         local extEnd = at + 2 + get16(&body[at])
         at += 2
-        if extEnd != blen { return TLS_ERR_PROTOCOL }
-        while at + 4 <= extEnd {
+        if extEnd != blen || !extensionsSound(&body[at], blen - at) { return TLS_ERR_PROTOCOL }
+        while at < extEnd {
             local et = get16(&body[at])
             local el = get16(&body[at + 2])
             at += 4
-            if at + el > extEnd { return TLS_ERR_PROTOCOL }
+            // Only what the ClientHello asked for may come back (RFC 8446 section 4.2, RFC 5246 section 7.4.1.4).
+            local asked = et == 43 || et == 51 ? max >= TLS_1_3
+                        : et == 11 || et == 23 || et == 0xff01 ? min <= TLS_1_2
+                        : et == 0 ? ch.named
+                        : et == 16 ? !ch.cfg.protocols.isEmpty()
+                        : et == 10 || et == 13
+            if !asked { return refuse(c, ALERT_UNSUPPORTED_EXTENSION) }
+            if et != 43 && et != 51 { older = true }
             if et == 43 {
                 if el != 2 { return TLS_ERR_PROTOCOL }
                 version = get16(&body[at])
+            } else if et == 0 {
+                if el != 0 { return TLS_ERR_PROTOCOL }           // the name was used (RFC 6066 section 3)
+            } else if et == 11 {
+                // ec_point_formats: a one-byte length, then formats, uncompressed among them (RFC 8422 section 5.2)
+                if el < 2 || 1 + body[at] as usize != el { return TLS_ERR_PROTOCOL }
+                local uncompressed = false
+                for i in 1..el { if body[at + i] == 0 { uncompressed = true } }
+                if !uncompressed { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
             } else if et == 51 {
                 if el < 4 || get16(&body[at + 2]) != el - 4 || el - 4 > SHARE_MAX { return TLS_ERR_PROTOCOL }
                 ch.group = get16(&body[at])                      // `kexClient` refuses one that was not offered
@@ -211,12 +233,12 @@ fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8)
             }
             at += el
         }
-        if at != extEnd { return TLS_ERR_PROTOCOL }
     }
     if version != 0 {
-        // supported_versions present: TLS 1.3, the session id echoed (RFC 8446 section 4.1.3)
-        if version != TLS_1_3 || max < TLS_1_3 { return TLS_ERR_VERSION }
-        if !echoed || c.protocolLen > 0 { return TLS_ERR_PROTOCOL }       // TLS 1.3 answers ALPN in EncryptedExtensions
+        // supported_versions present: TLS 1.3, legacy_version still 1.2, the session id echoed (RFC 8446 section 4.1.3)
+        if version != TLS_1_3 || legacy != TLS_1_2 { return TLS_ERR_VERSION }
+        if older { return refuse(c, ALERT_UNSUPPORTED_EXTENSION) }        // TLS 1.3 answers the others in EncryptedExtensions
+        if !echoed { return TLS_ERR_PROTOCOL }
         if !isSuite13(cs) { return TLS_ERR_UNSUPPORTED }
         if ch.shareLen == 0 || (ch.retried && cs != c.suite as usize) { return TLS_ERR_PROTOCOL }
         setSuite(c, TLS_1_3, cs)
@@ -244,6 +266,7 @@ fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize) -> i32 {
     if m[0] != 2 { return TLS_ERR_PROTOCOL }
     if h.msgLen >= 38 && ctEq(&m[6], &HRR_RANDOM[0], 32) {
         local again = readRetry(c, ch, &m[4], h.msgLen - 4, &sid[0], max)
+        if again == TLS_OK { again = boundary(c, h) }
         if again != TLS_OK { return again }
         // in the transcript a message_hash message with its hash replaces the first ClientHello (RFC 8446 section 4.4.1)
         local first: [u8; 4 + 48] = [0; 4 + 48]
@@ -264,7 +287,8 @@ fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize) -> i32 {
     h.th.alg = c.hashAlg
     trUpdate(&h.th, m, h.msgLen)
     if c.version != TLS_1_3 { return client12(c, h, ch) }
-    return atBoundary(h) ? client13(c, h, ch) : TLS_ERR_PROTOCOL
+    r = boundary(c, h)
+    return r != TLS_OK ? r : client13(c, h, ch)
 }
 
 /// Runs the client handshake over the open stream `over`, for a protocol that switches to TLS on a connection it already uses
