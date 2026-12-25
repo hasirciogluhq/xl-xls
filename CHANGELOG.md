@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/hasirciogluhq/xl-xls/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* X25519MLKEM768, the hybrid key exchange against quantum computers ([75b2080](https://github.com/hasirciogluhq/xl-xls/commit/75b208043dc1a640c08d4f0d7907ccc739206848))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-xls/compare/v0.1.1...v0.2.0) (2026-12-25)
 
 
