@@ -63,10 +63,16 @@ export struct Cert {
     permitted: str           // the GeneralSubtrees of nameConstraints
     excluded: str
     unknownCritical: bool    // a critical extension that is not one of the above
+    serial: str              // the content of the INTEGER
+    keyBits: str             // the subjectPublicKey as it stands in the certificate
+    crlPoints: str           // the DistributionPoints of cRLDistributionPoints
+    forOcsp: bool            // id-kp-OCSPSigning
+    mustStaple: bool         // the TLS feature status_request (RFC 7633): valid only with a stapled OCSP response
 }
 
 export const USAGE_SIGN: i32 = 0x80        // digitalSignature
 export const USAGE_CERT_SIGN: i32 = 0x04   // keyCertSign
+export const USAGE_CRL_SIGN: i32 = 0x02    // cRLSign
 
 // ---- time --------------------------------------------------------------------------------------------------------
 
@@ -80,7 +86,7 @@ fn daysFromCivil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// A UTCTime `YYMMDDHHMMSSZ` or a GeneralizedTime `YYYYMMDDHHMMSSZ`, the only forms RFC 5280 section 4.1.2.5 allows; -1 when malformed.
-fn time(v: *Value) -> i64 {
+export fn time(v: *Value) -> i64 {
     local s = v.body
     local long = v.tag == GENERALIZED_TIME
     if (!long && v.tag != UTC_TIME) || s.len != (long ? 15 : 13) || s.ptr[s.len as usize - 1] != b'Z' { return -1 }
@@ -101,7 +107,7 @@ fn time(v: *Value) -> i64 {
 // ---- parsing -----------------------------------------------------------------------------------------------------
 
 /// The SIG_* of an AlgorithmIdentifier.
-fn signatureAlg(id: str) -> i32 {
+export fn signatureAlg(id: str) -> i32 {
     local d = der(id)
     local oid = d.take(OID)
     switch {
@@ -147,6 +153,7 @@ fn publicKey(c: *Cert, info: *Der) {
     local key = info.bits()
     local oid = alg.take(OID)
     if info.bad || alg.bad { return }
+    c.keyBits = key
     if oid == "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01" {
         local outer = der(key)
         local pair = outer.enter(SEQUENCE)
@@ -183,8 +190,16 @@ fn purposes(c: *Cert, d: *Der) {
         if id == "\x55\x1d\x25\x00" { c.anyPurpose = true }
         if id == "\x2b\x06\x01\x05\x05\x07\x03\x01" { c.forServers = true }
         if id == "\x2b\x06\x01\x05\x05\x07\x03\x02" { c.forClients = true }
+        if id == "\x2b\x06\x01\x05\x05\x07\x03\x09" { c.forOcsp = true }
     }
     if list.bad { d.bad = true }
+}
+
+/// The TLS features the server of the certificate promises (RFC 7633 section 4): numbers of extensions, of which status_request (5) counts.
+fn features(c: *Cert, d: *Der) -> bool {
+    local list = d.enter(SEQUENCE)
+    while !list.bad && list.peek() != 0 { if list.take(INTEGER) == "\x05" { c.mustStaple = true } }
+    return list.done() && d.done()
 }
 
 /// The extensions; false when one is malformed or comes twice (RFC 5280 section 4.2).
@@ -228,10 +243,15 @@ fn extensions(c: *Cert, list: *Der) -> bool {
                 c.excluded = limits.optional(0xa1)
                 if !limits.done() { return false }
             }
+            case 31 { c.crlPoints = d.take(SEQUENCE) }
             case 32 { d.any() }             // certificatePolicies: every policy is acceptable (section 6.1.1 c)
             case 37 { purposes(c, &d) }
             default {
-                if isCritical { c.unknownCritical = true }
+                if oid == "\x2b\x06\x01\x05\x05\x07\x01\x18" {
+                    if !features(c, &d) { return false }
+                } else if isCritical {
+                    c.unknownCritical = true
+                }
                 continue
             }
         }
@@ -258,7 +278,7 @@ export fn parse(c: *Cert, text: str) -> bool {
 
     local d = der(tbs.body)
     d.optional(0xa0)                         // version
-    d.take(INTEGER)                          // serialNumber
+    c.serial = d.take(INTEGER)
     // The algorithm stands in the signed part too and must be the same (RFC 5280 section 4.1.1.2).
     if d.any().whole != alg.whole { return false }
     local issuer = d.any()

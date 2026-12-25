@@ -12,6 +12,7 @@ from "std/sys" import sysClose, sysSetRecvTimeout
 from "std/crypto/hash/digest" import DIGEST_SHA256, DIGEST_SHA384
 from "std/str" import fromParts
 from "std/str/string" import String
+from "session" import TlsSession
 
 export define TLS_OK = 0
 export define TLS_ERR_IO = -1             // socket failure or the peer closed during the handshake
@@ -38,6 +39,8 @@ export define TLS_1_2 = 0x0303
 export define TLS_1_3 = 0x0304
 
 export define REC_BUF = 16645             // 5 header + 2^14 + 256 (the largest TLS 1.3 record, RFC 8446 section 5.2)
+/// Room for a message after the handshake that comes in several records: the longest one taken, and a record.
+export define PART_BUF = 65536 + REC_BUF
 define RECV_TIMEOUT_MS = 20000
 
 /// What carries the records of a connection when that is not a socket of its own: a stream that is open already, a
@@ -91,6 +94,12 @@ export struct TlsConn {
     protocolLen: usize
     serverName: [u8; 255]    // on a server: the name the client asked for (`tlsServerName`)
     serverNameLen: usize
+    resumed: bool            // the handshake went back to an earlier one with a ticket (TLS 1.3)
+    session: *TlsSession     // a client: takes the tickets of the server
+    turn: u64                // `TlsSession.turn` of this connection
+    part: *u8                // a message after the handshake that has not come whole yet, nil when there was none (`postHandshake`)
+    partLen: usize
+    resumption: [u8; 48]     // resumption_master_secret, from which the keys of tickets come
 }
 
 global SUITES13: [u16; 3] = [0x1303, 0x1301, 0x1302]
@@ -129,6 +138,7 @@ export define ALERT_UNEXPECTED_MESSAGE = 10
 export define ALERT_RECORD_OVERFLOW = 22
 export define ALERT_ILLEGAL_PARAMETER = 47
 export define ALERT_NO_RENEGOTIATION = 100
+export define ALERT_MISSING_EXTENSION = 109
 export define ALERT_UNSUPPORTED_EXTENSION = 110
 
 /// TLS_ERR_PROTOCOL, with the alert that tells the peer about it.
@@ -166,6 +176,11 @@ export fn connReset(c: *TlsConn) {
     c.peerLen = 0
     c.protocolLen = 0
     c.serverNameLen = 0
+    c.resumed = false
+    c.session = nil
+    c.part = nil
+    c.partLen = 0
+    c.turn = 0
 }
 
 /// The application protocol both sides agreed on (ALPN), empty when there was none.

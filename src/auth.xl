@@ -5,6 +5,7 @@ from "std/sys" import sysClockSeconds, sysMap
 from "std/str" import fromParts
 from "x509/cert" import Cert, parse, KEY_RSA
 from "x509/roots" import RootStore
+from "x509/revocation" import RevocationList
 from "x509/path" import verifyPath, FOR_CLIENTS, TRUST_MALFORMED, TRUST_EMPTY_CHAIN
 from "truststore" import trustVerifyServer
 from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_CERT, TLS_ERR_CLOCK, TLS_ERR_SIGNATURE, TLS_ERR_UNSUPPORTED
@@ -20,12 +21,67 @@ from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, get16, get
 export struct Chain {
     certs: [Cert; MAX_CERTS]
     count: usize
+    staple: str              // the OCSP response that came with the first one, empty: none
+}
+
+/// Writes the certificates of `chain` to `out` as [u24 length, DER] each, the form in which a session keeps them, and returns the length;
+/// 0 when they take more than `cap` bytes.
+export fn packChain(chain: *Chain, out: *u8, cap: usize) -> usize {
+    local n: usize = 0
+    for i in 0..chain.count {
+        local text = chain.certs[i].der
+        if n + 3 + text.len as usize > cap { return 0 }
+        emit24(out, &n, text.len as usize)
+        emitBytes(out, &n, text.ptr, text.len as usize)
+    }
+    return n
+}
+
+/// Reads what `packChain` wrote. The certificates point into `b`.
+export fn unpackChain(b: *u8, n: usize, chain: *Chain) -> bool {
+    chain.count = 0
+    chain.staple = ""
+    local at: usize = 0
+    while at < n {
+        if at + 3 > n || at + 3 + get24(&b[at]) > n || chain.count == MAX_CERTS { return false }
+        local size = get24(&b[at])
+        if !parse(&chain.certs[chain.count], fromParts(&b[at + 3], size)) { return false }
+        chain.count++
+        at += 3 + size
+    }
+    return chain.count > 0
+}
+
+/// Keeps a copy of the peer's own certificate `der[0..n]` for `tlsPeerCertificate`.
+export fn keepPeer(c: *TlsConn, der: *u8, n: usize) -> i32 {
+    c.peer = sysMap(n) as *u8
+    if c.peer == nil { return TLS_ERR_MEMORY }
+    copyBytes(c.peer, der, n)
+    c.peerLen = n
+    return TLS_OK
 }
 
 // ---- our side ----------------------------------------------------------------------------------------------------
 
-/// Sends the Certificate message with the chain of `cr`, or an empty one when `cr` is nil.
-export fn sendCertificate(c: *TlsConn, h: *Hs, cr: *TlsCredentials) -> bool {
+/// Appends the CertificateStatus with the staple of `cr` (RFC 6066 section 8).
+fn emitStatus(out: *u8, n: *usize, cr: *TlsCredentials) {
+    emit(out, n, 1)                                             // ocsp
+    emit24(out, n, cr.stapleLen)
+    emitBytes(out, n, cr.staple, cr.stapleLen)
+}
+
+/// Sends the staple of `cr` in a message of its own, as TLS 1.2 does.
+export fn sendStatus(c: *TlsConn, h: *Hs, cr: *TlsCredentials) -> bool {
+    local n: usize = 0
+    emit(h.out, &n, 22)
+    emit24(h.out, &n, 4 + cr.stapleLen)
+    emitStatus(h.out, &n, cr)
+    return sendHs(c, h, h.out, n)
+}
+
+/// Sends the Certificate message with the chain of `cr`, or an empty one when `cr` is nil. `staple`: with its OCSP response, if it has one;
+/// this is where TLS 1.3 has it (RFC 8446 section 4.4.2.1).
+export fn sendCertificate(c: *TlsConn, h: *Hs, cr: *TlsCredentials, staple: bool) -> bool {
     local out = h.out
     local v13 = c.version == TLS_1_3
     local n: usize = 0
@@ -35,7 +91,17 @@ export fn sendCertificate(c: *TlsConn, h: *Hs, cr: *TlsCredentials) -> bool {
     local listAt = n
     emit24(out, &n, 0)
     if cr != nil && v13 {
-        emitBytes(out, &n, cr.list, cr.listLen)
+        local first: usize = 0
+        if staple && cr.staple != nil {
+            first = 3 + get24(cr.list)
+            emitBytes(out, &n, cr.list, first)
+            emit16(out, &n, 8 + cr.stapleLen)
+            emit16(out, &n, 5)                                  // status_request
+            emit16(out, &n, 4 + cr.stapleLen)
+            emitStatus(out, &n, cr)
+            first += 2
+        }
+        emitBytes(out, &n, &cr.list[first], cr.listLen - first)
     } else if cr != nil {
         // the same entries without the extensions of each certificate
         local at: usize = 0
@@ -147,14 +213,37 @@ export fn readRequest(c: *TlsConn, m: *u8, len: usize, list: **u8, listLen: *usi
 
 // ---- the peer's side ---------------------------------------------------------------------------------------------
 
+/// The OCSP response in the CertificateStatus `b[0..n]` (RFC 6066 section 8); empty when it is malformed.
+export fn readStatus(b: *u8, n: usize) -> str {
+    return n > 4 && b[0] == 1 && 4 + get24(&b[1]) == n ? fromParts(&b[4], n - 4) : ""
+}
+
+/// Reads the extensions `b[0..n]` of one certificate of TLS 1.3. Only answers to ours may come (RFC 8446 section 4.4.2), which is
+/// status_request when we `asked` for it. Its response is kept for the first certificate.
+fn readEntry(c: *TlsConn, b: *u8, n: usize, chain: *Chain, first: bool, asked: bool) -> i32 {
+    if !extensionsSound(b, n) { return TLS_ERR_PROTOCOL }
+    local at: usize = 0
+    while at < n {
+        local size = get16(&b[at + 2])
+        if get16(&b[at]) != 5 || !asked { return refuse(c, ALERT_UNSUPPORTED_EXTENSION) }
+        local staple = readStatus(&b[at + 4], size)
+        if staple.len == 0 { return TLS_ERR_PROTOCOL }
+        if first { chain.staple = staple }
+        at += 4 + size
+    }
+    return TLS_OK
+}
+
 /// Reads the Certificate message `m[0..len]` (header included). The peer's own certificate is also kept in `c.peer`. A list without a
 /// certificate is no error here. Certificates after the first MAX_CERTS are not looked at: a path that needs one of them is not found.
-export fn readCertificate(c: *TlsConn, m: *u8, len: usize, chain: *Chain) -> i32 {
+/// `asked`: the peer was asked to staple an OCSP response.
+export fn readCertificate(c: *TlsConn, m: *u8, len: usize, chain: *Chain, asked: bool) -> i32 {
     local v13 = c.version == TLS_1_3
     local at: usize = v13 ? 5 : 4
     if len < at + 3 || (v13 && m[4] != 0) || at + 3 + get24(&m[at]) != len { return TLS_ERR_PROTOCOL }
     at += 3
     chain.count = 0
+    chain.staple = ""
     while at < len {
         if at + 3 > len { return TLS_ERR_PROTOCOL }
         local size = get24(&m[at])
@@ -165,40 +254,38 @@ export fn readCertificate(c: *TlsConn, m: *u8, len: usize, chain: *Chain) -> i32
             c.trust = TRUST_MALFORMED
             return TLS_ERR_CERT
         }
-        if chain.count == 0 {
-            c.peer = sysMap(size) as *u8
-            if c.peer == nil { return TLS_ERR_MEMORY }
-            copyBytes(c.peer, &m[at], size)
-            c.peerLen = size
+        local first = chain.count == 0
+        if first {
+            local r = keepPeer(c, &m[at], size)
+            if r != TLS_OK { return r }
         }
         if kept { chain.count++ }
         at += size
         if v13 {
-            // the extensions of this certificate: only answers to ours may come, and we ask for none (RFC 8446 section 4.4.2)
             if at + 2 > len || at + 2 + get16(&m[at]) > len { return TLS_ERR_PROTOCOL }
-            if get16(&m[at]) != 0 {
-                return extensionsSound(&m[at + 2], get16(&m[at])) ? refuse(c, ALERT_UNSUPPORTED_EXTENSION) : TLS_ERR_PROTOCOL
-            }
-            at += 2
+            local r = readEntry(c, &m[at + 2], get16(&m[at]), chain, first, asked)
+            if r != TLS_OK { return r }
+            at += 2 + get16(&m[at])
         }
     }
     return TLS_OK
 }
 
-/// Whether the chain is trusted: for the server `host` when it is not nil, else as a client's. `roots` nil: those of the process.
-export fn checkChain(c: *TlsConn, chain: *Chain, host: *u8, roots: *RootStore) -> i32 {
+/// Whether the chain is trusted: for the server `host` when it is not nil, else as a client's. `roots` nil: those of the process. `revoked`
+/// nil: revocation is not checked.
+export fn checkChain(c: *TlsConn, chain: *Chain, host: *u8, roots: *RootStore, revoked: *RevocationList) -> i32 {
     local now = sysClockSeconds()
     if now < 0 { return TLS_ERR_CLOCK }
-    c.trust = host != nil ? trustVerifyServer(&chain.certs[0], chain.count, host, roots, now)
-                          : verifyPath(&chain.certs[0], chain.count, roots, FOR_CLIENTS, now)
+    c.trust = host != nil ? trustVerifyServer(&chain.certs[0], chain.count, host, roots, now, revoked, chain.staple)
+                          : verifyPath(&chain.certs[0], chain.count, roots, FOR_CLIENTS, now, revoked, "")
     return c.trust != 0 ? TLS_ERR_CERT : TLS_OK
 }
 
 /// A server: reads and checks the Certificate `m[0..len]` of a client. It may be empty unless `cfg.clientRequired`.
 export fn readClient(c: *TlsConn, m: *u8, len: usize, chain: *Chain, cfg: *TlsServerConfig) -> i32 {
-    local r = readCertificate(c, m, len, chain)
+    local r = readCertificate(c, m, len, chain, false)
     if r != TLS_OK { return r }
-    if chain.count > 0 { return checkChain(c, chain, nil, cfg.clientRoots) }
+    if chain.count > 0 { return checkChain(c, chain, nil, cfg.clientRoots, cfg.revocation) }
     if !cfg.clientRequired { return TLS_OK }
     c.trust = TRUST_EMPTY_CHAIN
     return TLS_ERR_CERT

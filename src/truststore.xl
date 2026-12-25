@@ -20,10 +20,11 @@ from "x509/cert" import Cert, hasDnsName, hasIp
 from "x509/roots" import RootStore
 from "x509/path" import verifyPath, FOR_SERVERS, TRUST_OK, TRUST_NO_ROOTS, TRUST_BAD_HOST, TRUST_EXPIRED, TRUST_UNKNOWN_ISSUER
 from "x509/path" import TRUST_BAD_SIGNATURE, TRUST_NOT_CA, TRUST_EMPTY_CHAIN, TRUST_PURPOSE, TRUST_NAME_CONSTRAINT, TRUST_CRITICAL
-from "x509/path" import TRUST_MALFORMED
+from "x509/path" import TRUST_MALFORMED, TRUST_REVOKED, TRUST_NO_STATUS
+from "x509/revocation" import RevocationList
 
 export { TRUST_OK, TRUST_NO_ROOTS, TRUST_BAD_HOST, TRUST_EXPIRED, TRUST_UNKNOWN_ISSUER, TRUST_BAD_SIGNATURE } from "x509/path"
-export { TRUST_NOT_CA, TRUST_EMPTY_CHAIN, TRUST_PURPOSE, TRUST_NAME_CONSTRAINT, TRUST_CRITICAL, TRUST_MALFORMED } from "x509/path"
+export { TRUST_NOT_CA, TRUST_EMPTY_CHAIN, TRUST_PURPOSE, TRUST_NAME_CONSTRAINT, TRUST_CRITICAL, TRUST_MALFORMED, TRUST_REVOKED, TRUST_NO_STATUS } from "x509/path"
 
 /// The anchors in use; nil until they are loaded or set. A set that was replaced is not freed: a handshake may still read it.
 global anchors: *RootStore = nil
@@ -130,9 +131,14 @@ export fn coversHost(c: *Cert, host: *u8) -> bool {
 /// Whether the server certificate `chain[0]` is trusted for `host` at time `now`, with the other certificates it sent as help. A
 /// TRUST_* code. The anchors are `roots`, or those of the process when it is nil.
 export fn trustVerifyServer(chain: *Cert, count: usize, host: *u8, roots: *RootStore, now: i64) -> i32 {
+    return trustVerifyServer(chain, count, host, roots, now, nil, "")
+}
+
+/// `trustVerifyServer` with what is known about revoked certificates, and the OCSP response the server stapled.
+export fn trustVerifyServer(chain: *Cert, count: usize, host: *u8, roots: *RootStore, now: i64, revoked: *RevocationList, staple: str) -> i32 {
     if count == 0 { return TRUST_EMPTY_CHAIN }
     if !coversHost(&chain[0], host) { return TRUST_BAD_HOST }
-    return verifyPath(chain, count, roots != nil ? roots : current(), FOR_SERVERS, now)
+    return verifyPath(chain, count, roots != nil ? roots : current(), FOR_SERVERS, now, revoked, staple)
 }
 
 /// `trustVerifyServer` with the anchors of the process.
@@ -152,6 +158,8 @@ export fn trustErrorText(code: i32) -> *u8 {
         case TRUST_NAME_CONSTRAINT { return "a CA of the chain is not allowed to issue for this name" }
         case TRUST_CRITICAL { return "certificate has an unknown critical extension" }
         case TRUST_MALFORMED { return "certificate is malformed" }
+        case TRUST_REVOKED { return "certificate was revoked by its CA" }
+        case TRUST_NO_STATUS { return "nothing tells whether the certificate was revoked" }
         default { return "unknown error" }
     }
 }

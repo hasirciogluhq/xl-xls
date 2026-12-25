@@ -73,6 +73,36 @@ tlsAcceptWith(listener, &config, &c)                // then `tlsPeerCertificate(
 
 A handshake that fails tells the other side why, with the alert of RFC 8446 section 6.2.
 
+## Resumption
+
+The next connection to the same server can skip the certificates and signatures (TLS 1.3). Both sides turn it on:
+
+```xlang
+local session = TlsSession()                        // one for each server, kept between the connections
+own.session = &session                              // `c.resumed` says whether it worked
+
+local keys = TlsTicketKeys()                        // one for the server; `keys.rotate()` once a day or less often
+config.tickets = &keys
+```
+
+- The key exchange runs all the same, and there is no early data, which could be replayed.
+- Both sides check the certificate of the other again: dates, roots, host name, revocation.
+- A ticket is used once, and is good for a day after the full handshake. The next one arrives with the first `tlsRead`.
+
+## Revocation
+
+```xlang
+local revoked = RevocationList()
+revoked.addPem(crl)                                 // CRLs; `add` takes DER
+own.revocation = &revoked                           // also in TlsServerConfig, for the certificates of clients
+revoked.required = true                             // refuse a certificate whose state is unknown; without it only a revoked one
+
+tlsSetStaple(&credentials, response, length)        // a server: the OCSP response it sends along
+```
+
+A client with a `revocation` asks the server for an OCSP response and checks it. The package downloads nothing: getting CRLs and responses,
+and renewing them, is up to the program. Without `revocation` a revoked certificate is accepted until it expires.
+
 ## Any stream
 
 `tlsClientOver` and `tlsServerOver` run on a `TlsTransport`, an interface with `read` and `write`: a connection that starts in plain
@@ -101,9 +131,11 @@ trustSetBundlePem(roots, length)
 | Key exchange | X25519MLKEM768 (TLS 1.3), against recordings opened by a later quantum computer; X25519, P-256, P-384; HelloRetryRequest in both roles |
 | Certificates | ECDSA P-256, P-384 and P-521, Ed25519, RSA of 2048 to 4096 bits; `TlsCredentials` takes ECDSA P-256 and P-384 and RSA |
 | Choices | ALPN (RFC 7301), a certificate by server name (SNI), certificates of clients in both roles |
+| Resumption | TLS 1.3 tickets (RFC 8446 section 4.6.1) in both roles, always with a key exchange |
+| Revocation | CRLs (RFC 5280 section 5) and stapled OCSP responses (RFC 6960, RFC 6066 section 8), when the program asks for it; `status_request` in a certificate (RFC 7633) |
 | Validation | RFC 5280: a path to a root is found whatever the order of the certificates sent; dates, `basicConstraints`, `keyUsage`, `extendedKeyUsage`, name constraints; a critical extension that is not known is refused, SHA-1 and MD5 too |
 
-Not yet: session resumption, Ed25519 keys of our own, revocation (OCSP, CRL).
+Not yet: Ed25519 keys of our own, resumption of TLS 1.2, delta CRLs.
 
 **Timing:** ML-KEM, X25519, ChaCha20-Poly1305 and the comparison of MACs take the same time whatever the secret. The private-key
 operations of RSA and ECDSA (and with them the P-256 and P-384 key exchange) and the table-based AES of `std/crypto` do **not** yet. Where an
@@ -120,6 +152,7 @@ Never: SSL 3, TLS 1.0 and 1.1, RSA key transport, CBC suites, RC4, renegotiation
 | `src/client.xl`, `client13.xl`, `client12.xl` | the client: ClientHello and ServerHello, then each version |
 | `src/server.xl`, `server13.xl`, `server12.xl` | the server, the same way |
 | `src/config.xl` | what a client and a server want |
+| `src/session.xl` | sessions of a client, tickets of a server |
 | `src/handshake.xl` | handshake messages, key exchange, ALPN |
 | `src/auth.xl` | certificate messages and the proof of the key, for both sides |
 | `src/record.xl` | records, `tlsRead`, `tlsWrite`, `tlsClose` |
@@ -128,6 +161,7 @@ Never: SSL 3, TLS 1.0 and 1.1, RSA key transport, CBC suites, RC4, renegotiation
 | `src/credentials.xl`, `src/truststore.xl` | a certificate with its key; the roots of the process |
 | `src/x509/der.xl`, `cert.xl` | DER; one certificate: its fields, names and signature |
 | `src/x509/path.xl`, `roots.xl` | validation of a chain; a set of trusted roots |
+| `src/x509/revocation.xl` | CRLs and OCSP responses |
 
 ## Test
 

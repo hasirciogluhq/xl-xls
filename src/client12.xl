@@ -1,5 +1,5 @@
 // xl-xls/client12: the TLS 1.2 client after ServerHello, ECDHE only (RFC 5246 section 7.3, RFC 8422 section 2):
-//   server   Certificate, ServerKeyExchange (named curve + signed point), [CertificateRequest], ServerHelloDone
+//   server   Certificate, [CertificateStatus], ServerKeyExchange (named curve + signed point), [CertificateRequest], ServerHelloDone
 //   client   [Certificate], ClientKeyExchange (our point), [CertificateVerify], ChangeCipherSpec, Finished
 //   server   ChangeCipherSpec, Finished
 // The master secret is the extended one when the server agreed (RFC 7627); session resumption and renegotiation
@@ -9,7 +9,7 @@ from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_SIGNAT
 from "conn" import TLS_ERR_ENTROPY, suiteEcdsa, suiteChacha
 from "keys" import trHash, trUpdate, master12, keyBlock12, finished12
 from "handshake" import Hs, ClientHs, Kex, nextHs, sendHs, sendCcs, kexNew, kexShared, groupKnown, boundary
-from "auth" import Chain, readCertificate, checkChain, readRequest, typeWanted, sendCertificate, sendVerify
+from "auth" import Chain, readCertificate, readStatus, checkChain,readRequest, typeWanted, sendCertificate, sendVerify
 from "credentials" import TlsCredentials
 from "sign" import schemeAlg, pickScheme, verifySigned
 from "wire" import get16, copyBytes, ctEq
@@ -21,18 +21,26 @@ export fn client12(c: *TlsConn, h: *Hs, ch: *ClientHs) -> i32 {
     if m == nil { return err }
     if m[0] != 11 { return TLS_ERR_PROTOCOL }
     local chain: Chain = Chain { }
-    local r = readCertificate(c, m, h.msgLen, &chain)
+    local r = readCertificate(c, m, h.msgLen, &chain, false)
     if r != TLS_OK { return r }
     if chain.count == 0 { return TLS_ERR_PROTOCOL }
-    r = checkChain(c, &chain, ch.host, ch.cfg.roots)
+    trUpdate(&h.th, m, h.msgLen)
+    m = nextHs(c, h, &err)
+    if m == nil { return err }
+    // ---- [CertificateStatus]: may be left out even when the server agreed to it (RFC 6066 section 8)
+    if m[0] == 22 && ch.stapled {
+        chain.staple = readStatus(&m[4], h.msgLen - 4)
+        if chain.staple.len == 0 { return TLS_ERR_PROTOCOL }
+        trUpdate(&h.th, m, h.msgLen)
+        m = nextHs(c, h, &err)
+        if m == nil { return err }
+    }
+    r = checkChain(c, &chain, ch.host, ch.cfg.roots, ch.cfg.revocation)
     if r != TLS_OK { return r }
     if suiteEcdsa(c.suite as usize) == (chain.certs[0].keyType == KEY_RSA) { return TLS_ERR_UNSUPPORTED }
-    trUpdate(&h.th, m, h.msgLen)
 
     // ---- ServerKeyExchange: ECParameters (curve_type 3 = named_curve, the group), the point, the signature over
     //      client_random || server_random || params (RFC 8422 section 5.4)
-    m = nextHs(c, h, &err)
-    if m == nil { return err }
     local mb = &m[4]
     local bl = h.msgLen - 4
     if m[0] != 12 || bl < 4 || mb[0] != 3 { return TLS_ERR_PROTOCOL }
@@ -84,7 +92,7 @@ export fn client12(c: *TlsConn, h: *Hs, ch: *ClientHs) -> i32 {
     local pms: [u8; 48] = [0; 48]
     local pmsLen = kexShared(&k, peer, plen, &pms[0])
     if pmsLen == 0 { return TLS_ERR_PROTOCOL }
-    if requested && !sendCertificate(c, h, own) { return TLS_ERR_IO }
+    if requested && !sendCertificate(c, h, own, false) { return TLS_ERR_IO }
     local cke: [u8; 5 + 97] = [0; 5 + 97]
     cke[0] = 16
     cke[1] = 0

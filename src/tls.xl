@@ -11,7 +11,9 @@
 //                   way to skip validation.
 //                   A server may ask clients for a certificate, checked the same way but for the name.
 //   choices         the application protocol (ALPN, RFC 7301), and one of several server certificates by name (SNI)
-//   not supported   resumption / PSK / 0-RTT, Ed25519 keys of our own, OCSP / SCT.
+//   resumption      TLS 1.3 tickets with a key exchange (`TlsSession`, `TlsTicketKeys`); off until a configuration has one
+//   revocation      CRLs the program loads, and OCSP responses that servers staple (`RevocationList`); off until a configuration has one
+//   not supported   resumption of TLS 1.2, external PSKs, 0-RTT, Ed25519 keys of our own, SCT; CRLs and OCSP responses are not fetched.
 // `TlsClientConfig` and `TlsServerConfig` hold what a program wants; the functions whose name ends in
 // `With` take one.
 // `tlsClientOver` and `tlsServerOver` run on a `TlsTransport` instead of a socket of their own: a connection that starts in
@@ -20,17 +22,19 @@
 // mapped on connect and released by `tlsClose`. An accepted connection is an ordinary `TlsConn`.
 // Layout: conn (state, codes, suites), wire (bytes), record (records, application data), keys (transcripts and key
 // derivation), handshake (message reader, key exchange, ALPN), auth (certificates and their proof), sign (signature schemes),
-// credentials, config,
+// credentials, config, session (tickets),
 // client / client13 / client12, server / server13 / server12, socket (TCP).
 export { TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_VERSION, TLS_ERR_CERT } from "conn"
 export { TLS_ERR_SIGNATURE, TLS_ERR_FINISHED, TLS_ERR_ENTROPY, TLS_ERR_MEMORY, TLS_ERR_RETRY, TLS_ERR_UNSUPPORTED } from "conn"
 export { TLS_ERR_CLOCK, TLS_ERR_DNS, TLS_ERR_AEAD, TLS_ERR_CREDENTIALS, TLS_ERR_DOWNGRADE, TLS_ERR_ALPN, TLS_1_2, TLS_1_3 } from "conn"
 export { TlsTransport, tlsErrorText, tlsProtocol, tlsServerName, tlsPeerCertificate } from "conn"
 export { TlsClientConfig, TlsServerConfig } from "config"
+export { TlsSession, TlsTicketKeys } from "session"
 export { RootStore } from "x509/roots"
+export { RevocationList } from "x509/revocation"
 export { tlsWrite, tlsRead, tlsClose } from "record"
 export { tlsClientOver, tlsClientOverWith } from "client"
-export { TlsCredentials, tlsLoadCredentialsPem, tlsFreeCredentials } from "credentials"
+export { TlsCredentials, tlsLoadCredentialsPem, tlsSetStaple, tlsFreeCredentials } from "credentials"
 export { tlsServerOver, tlsServerOverWith } from "server"
 #if os != "none"
 export { tlsLoadCredentials } from "credentials"

@@ -6,7 +6,7 @@
 #                    choice   the RFC allows what we do; the runner wants the other way
 #                    alert    we refuse too, with another alert or at another point
 #                    gap      something to fix; take the line out with the fix
-# Tests that need a flag the shim does not know (DTLS, QUIC, resumption, ...) are skipped. Any other test that fails, fails the run.
+# Tests that need a flag the shim does not know (DTLS, QUIC, early data, resumption of TLS 1.2, ...) are skipped. Any other test that fails, fails the run.
 #   test/bogo/run.sh [xlc] [stdlib dir] [runner flags...]        needs git and go; for one test: -test NAME, with -include-disabled for
 #                                                                a test in config.json
 set -eu

@@ -5,14 +5,15 @@
 //   - is signed with the key of the next, whose name is its issuer;
 //   - after the first: is a CA, may sign certificates, and has no more CAs below it than its pathLenConstraint allows;
 //   - allows the purpose (extendedKeyUsage; for a CA it limits what is below it);
-//   - has only names that the nameConstraints of all above it allow.
+//   - has only names that the nameConstraints of all above it allow;
+//   - was not revoked by its CA, as far as the `RevocationList` tells, when there is one (`revocation`).
 // A trust anchor is a name and a key: that it is in the store is what makes it trusted, not its own signature. Its dates and limits
 // count all the same.
-// Not checked: revocation (OCSP, CRL).
 from "std/collections/vec" import Vec
 from "der" import Der, Value, der, part
 from "cert" import Cert, validAt, signedBy, sameName, NAME_DNS, NAME_IP, NAME_DIRECTORY, USAGE_SIGN, USAGE_CERT_SIGN, SIG_NONE
 from "roots" import RootStore
+from "revocation" import RevocationList, STATUS_GOOD, STATUS_REVOKED
 
 export define TRUST_OK = 0
 export define TRUST_NO_ROOTS = 1
@@ -26,6 +27,8 @@ export define TRUST_PURPOSE = 8           // the certificate is not for this use
 export define TRUST_NAME_CONSTRAINT = 9   // a CA above it does not allow one of its names
 export define TRUST_CRITICAL = 10         // a critical extension that is not known
 export define TRUST_MALFORMED = 11        // not a certificate
+export define TRUST_REVOKED = 12
+export define TRUST_NO_STATUS = 13        // nothing tells whether it is revoked, and it must be known
 
 export define FOR_SERVERS = 1             // the certificate of a server, checked by a client
 export define FOR_CLIENTS = 2
@@ -43,6 +46,8 @@ struct Search {
     now: i64
     path: [*Cert; 8]
     checks: i32
+    revoked: *RevocationList // nil: not checked
+    staple: str              // the OCSP response that came with the first certificate
     why: i32                 // what stopped the way that came furthest
 }
 
@@ -176,11 +181,28 @@ fn climb(s: *Search, n: usize) -> bool {
     return false
 }
 
-/// Whether `ca` signed `c`, as long as there are checks left.
+/// Whether `c`, which `ca` signed, was not revoked as far as is known and asked for. A certificate that is an anchor itself needs no CA to
+/// speak for it.
+fn standing(s: *Search, c: *Cert, ca: *Cert) -> bool {
+    if s.revoked == nil || c.der == ca.der { return true }
+    local first = c == s.path[0]
+    local status = s.revoked.status(c, ca, first ? s.staple : "", s.now)
+    if status == STATUS_REVOKED {
+        s.why = TRUST_REVOKED
+        return false
+    }
+    // Clients are not asked for a staple, so their certificates cannot be held to the promise of one.
+    local promised = first && c.mustStaple && s.purpose == FOR_SERVERS
+    if status == STATUS_GOOD ? !promised || s.staple.len > 0 : !promised && !s.revoked.required { return true }
+    s.why = TRUST_NO_STATUS
+    return false
+}
+
+/// Whether `ca` signed `c` and has not revoked it, as long as there are checks left.
 fn signs(s: *Search, c: *Cert, ca: *Cert) -> bool {
     if s.checks == MAX_CHECKS { return false }
     s.checks++
-    if signedBy(c, ca) { return true }
+    if signedBy(c, ca) { return standing(s, c, ca) }
     // An unknown algorithm is no wrong signature: the certificate has no known issuer.
     if c.sigAlg != SIG_NONE { s.why = TRUST_BAD_SIGNATURE }
     return false
@@ -189,6 +211,12 @@ fn signs(s: *Search, c: *Cert, ca: *Cert) -> bool {
 /// Whether `certs[0]` is trusted at `now` (seconds since 1970-01-01 UTC) for `purpose` (FOR_SERVERS, FOR_CLIENTS), with the other
 /// `count - 1` certificates as help. A TRUST_* code. The names of the first certificate are not compared with anything here.
 export fn verifyPath(certs: *Cert, count: usize, roots: *RootStore, purpose: i32, now: i64) -> i32 {
+    return verifyPath(certs, count, roots, purpose, now, nil, "")
+}
+
+/// `verifyPath` that also refuses what `revoked` knows to be revoked. `staple` is the OCSP response that came with the first certificate,
+/// or empty.
+export fn verifyPath(certs: *Cert, count: usize, roots: *RootStore, purpose: i32, now: i64, revoked: *RevocationList, staple: str) -> i32 {
     if count == 0 { return TRUST_EMPTY_CHAIN }
     if roots.certs.isEmpty() { return TRUST_NO_ROOTS }
     local leaf = &certs[0]
@@ -198,7 +226,7 @@ export fn verifyPath(certs: *Cert, count: usize, roots: *RootStore, purpose: i32
     if leaf.keyUsage >= 0 && (leaf.keyUsage & USAGE_SIGN) == 0 { return TRUST_PURPOSE }
     if !allowsPurpose(leaf, purpose) { return TRUST_PURPOSE }
     local s = Search { certs: certs, count: count, roots: roots, purpose: purpose, now: now, path: [nil; 8], checks: 0,
-        why: TRUST_UNKNOWN_ISSUER }
+        revoked: revoked, staple: staple, why: TRUST_UNKNOWN_ISSUER }
     s.path[0] = leaf
     return climb(&s, 1) ? TRUST_OK : s.why
 }

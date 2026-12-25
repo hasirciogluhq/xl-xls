@@ -1,0 +1,197 @@
+// What CRLs and OCSP responses say about certificates (src/x509/revocation.xl), and the tickets of a server (src/session.xl). The data comes
+// from x509/revoked.sh. Each source that must not count has a neighbor that differs in one thing and does.
+from "std" import String, Vec
+from "std/str" import fromParts
+from "std/encoding/pem" import pemNext
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect, expectEq
+from "github.com/hasirciogluhq/xl-xls/x509/cert" import Cert, parse
+from "github.com/hasirciogluhq/xl-xls/x509/roots" import RootStore
+from "github.com/hasirciogluhq/xl-xls/x509/path" import verifyPath, FOR_SERVERS, FOR_CLIENTS, TRUST_OK, TRUST_REVOKED, TRUST_NO_STATUS
+from "github.com/hasirciogluhq/xl-xls/x509/revocation" import RevocationList, Crl, parseCrl, ocspStatus, STATUS_GOOD, STATUS_REVOKED, STATUS_UNKNOWN
+from "github.com/hasirciogluhq/xl-xls/session" import TlsTicketKeys, TicketState, sealTicket, openTicket, ticketLeft, TICKET_ROOM, MAX_PEER
+import * from "x509/revoked"
+
+/// The DER of a PEM text with one block.
+fn derOf(pem: str, label: *u8) -> String {
+    local room: [u8; 4096] = [0; 4096]
+    local at: usize = 0
+    return String(fromParts(&room[0], pemNext(pem.ptr, pem.len as usize, &at, label, &room[0], 4096)))
+}
+
+/// The verdict on `cert`, sent with `help`, by what `crls` and `staple` say, an hour after the fixture was made.
+fn verdict(cert: str, help: str, crls: str, staple: str, required: bool, purpose: i32) -> i32 {
+    local roots = RootStore()
+    roots.addPem(ca)
+    local list = RevocationList()
+    list.required = required
+    list.addPem(crls)
+    local first = derOf(cert, "CERTIFICATE")
+    local second = derOf(help, "CERTIFICATE")
+    local response = derOf(staple, "OCSP RESPONSE")
+    local certs: [Cert; 2] = [Cert { }; 2]
+    parse(&certs[0], first.asStr())
+    local count: usize = help.len > 0 && parse(&certs[1], second.asStr()) ? 2 : 1
+    return verifyPath(&certs[0], count, &roots, purpose, made + 3600, &list, response.asStr())
+}
+
+/// Checks a server certificate twice: `loose` when an unknown state passes, and `strict` when it does not.
+fn is(t: *T, cert: str, crls: str, staple: str, loose: i32, strict: i32) {
+    expectEq(t, verdict(cert, "", crls, staple, false, FOR_SERVERS) as i64, loose as i64)
+    expectEq(t, verdict(cert, "", crls, staple, true, FOR_SERVERS) as i64, strict as i64)
+}
+
+fn lists(t: *T) {
+    is(t, server, "", "", TRUST_OK, TRUST_NO_STATUS)
+    is(t, server, crlListed, "", TRUST_OK, TRUST_OK)
+    is(t, server, crlNone, "", TRUST_OK, TRUST_OK)
+    is(t, gone, crlListed, "", TRUST_REVOKED, TRUST_REVOKED)
+    is(t, gone, crlNone, "", TRUST_OK, TRUST_OK)
+    // an old list knows who was revoked, but not who was not
+    is(t, gone, crlOld, "", TRUST_REVOKED, TRUST_REVOKED)
+    is(t, server, crlOld, "", TRUST_OK, TRUST_NO_STATUS)
+    // one by another CA of the same name
+    is(t, server, crlForged, "", TRUST_OK, TRUST_NO_STATUS)
+    // clients
+    expectEq(t, verdict(alice, "", crlListed, "", true, FOR_CLIENTS) as i64, TRUST_OK)
+    expectEq(t, verdict(bob, "", crlListed, "", false, FOR_CLIENTS) as i64, TRUST_REVOKED)
+}
+
+fn intermediates(t: *T) {
+    expectEq(t, verdict(below, middle, crlNone, "", false, FOR_SERVERS) as i64, TRUST_OK)
+    expectEq(t, verdict(below, middle, crlListed, "", false, FOR_SERVERS) as i64, TRUST_REVOKED)
+    // every certificate needs its state: the CA of `below` may not sign CRLs, so that of `below` stays unknown
+    local both = String(crlNone)
+    both.append(crlSilent)
+    expectEq(t, verdict(below, middle, both.asStr(), "", true, FOR_SERVERS) as i64, TRUST_NO_STATUS)
+}
+
+fn parts(t: *T) {
+    // a list for one distribution point counts for certificates that name it
+    is(t, gone, crlPoint, "", TRUST_OK, TRUST_NO_STATUS)
+    is(t, pointed, crlPoint, "", TRUST_OK, TRUST_OK)
+    is(t, gone, crlUsers, "", TRUST_REVOKED, TRUST_REVOKED)
+    is(t, gone, crlCas, "", TRUST_OK, TRUST_NO_STATUS)
+    expectEq(t, verdict(below, middle, crlUsers, "", false, FOR_SERVERS) as i64, TRUST_OK)
+    expectEq(t, verdict(below, middle, crlCas, "", false, FOR_SERVERS) as i64, TRUST_REVOKED)
+    // lists that do not say all are not taken at all
+    local l = RevocationList()
+    expectEq(t, l.addPem(crlSome) as i64, 0)
+    expectEq(t, l.addPem(crlDelta) as i64, 0)
+    expectEq(t, l.addPem(crlListed) as i64, 1)
+}
+
+fn responses(t: *T) {
+    is(t, server, "", ocspGood, TRUST_OK, TRUST_OK)
+    is(t, server, "", ocspGood256, TRUST_OK, TRUST_OK)
+    is(t, gone, "", ocspRevoked, TRUST_REVOKED, TRUST_REVOKED)
+    is(t, server, "", ocspRevoked, TRUST_OK, TRUST_NO_STATUS)    // about another certificate
+    is(t, gone, "", ocspGood, TRUST_OK, TRUST_NO_STATUS)
+    is(t, server, "", ocspDelegated, TRUST_OK, TRUST_OK)
+    is(t, server, "", ocspUnfit, TRUST_OK, TRUST_NO_STATUS)      // signed by a certificate that is not for OCSP
+    is(t, server, "", ocspStranger, TRUST_OK, TRUST_NO_STATUS)   // and by another CA of the same name
+    is(t, gone, crlListed, ocspGood, TRUST_REVOKED, TRUST_REVOKED)
+    // a certificate that promises a staple
+    is(t, promise, "", "", TRUST_NO_STATUS, TRUST_NO_STATUS)
+    is(t, promise, crlListed, "", TRUST_NO_STATUS, TRUST_NO_STATUS)
+    is(t, promise, "", ocspGood, TRUST_NO_STATUS, TRUST_NO_STATUS)
+    is(t, promise, "", ocspKept, TRUST_OK, TRUST_OK)
+}
+
+fn times(t: *T) {
+    local about = derOf(server, "CERTIFICATE")
+    local by = derOf(ca, "CERTIFICATE")
+    local text = derOf(ocspGood, "OCSP RESPONSE")
+    local c: Cert = Cert { }
+    local issuer: Cert = Cert { }
+    parse(&c, about.asStr())
+    parse(&issuer, by.asStr())
+    expectEq(t, ocspStatus(text.asStr(), &c, &issuer, made) as i64, STATUS_GOOD)
+    expectEq(t, ocspStatus(text.asStr(), &c, &issuer, made - 3600) as i64, STATUS_UNKNOWN)
+    expectEq(t, ocspStatus(text.asStr(), &c, &issuer, made + 5999 * 86400) as i64, STATUS_GOOD)
+    expectEq(t, ocspStatus(text.asStr(), &c, &issuer, made + 6001 * 86400) as i64, STATUS_UNKNOWN)
+}
+
+/// No cut of a list or a response is taken, and no changed byte turns one into another answer.
+fn damage(t: *T) {
+    local crl = derOf(crlListed, "X509 CRL")
+    local l: Crl = Crl { }
+    local taken = 0
+    for i in 0..crl.length() {
+        local text = String(fromParts(crl.ptr, i))
+        if parseCrl(&l, text.asStr()) { taken++ }
+    }
+    expectEq(t, taken, 0)
+
+    local about = derOf(gone, "CERTIFICATE")
+    local by = derOf(ca, "CERTIFICATE")
+    local good = derOf(ocspRevoked, "OCSP RESPONSE")
+    local c: Cert = Cert { }
+    local issuer: Cert = Cert { }
+    parse(&c, about.asStr())
+    parse(&issuer, by.asStr())
+    expectEq(t, ocspStatus(good.asStr(), &c, &issuer, made) as i64, STATUS_REVOKED)
+    local wrong = 0
+    for i in 0..good.length() {
+        local cut = String(fromParts(good.ptr, i))
+        if ocspStatus(cut.asStr(), &c, &issuer, made) != STATUS_UNKNOWN { wrong++ }
+        for bit in 0 as usize..2 {
+            local text = good.clone()
+            text.ptr[i] ^= bit == 0 ? 1 : 0x80
+            if ocspStatus(text.asStr(), &c, &issuer, made) == STATUS_GOOD { wrong++ }
+        }
+    }
+    expectEq(t, wrong, 0)
+}
+
+fn tickets(t: *T) {
+    local keys = TlsTicketKeys()
+    local s: TicketState = TicketState { }
+    s.hashAlg = 1
+    s.since = 1700000000
+    for i in 0..48 { s.key[i] = i as u8 }
+    s.name = "localhost"
+    s.nameLen = 9
+    s.peer = "certificate"
+    s.peerLen = 11
+    local sealed: [u8; TICKET_ROOM] = [0; TICKET_ROOM]
+    local room: [u8; TICKET_ROOM] = [0; TICKET_ROOM]
+    local n = sealTicket(&keys, &s, &sealed[0])
+    local o: TicketState = TicketState { }
+    expect(t, n > 0 && openTicket(&keys, &sealed[0], n, &room[0], &o), "opens")
+    expect(t, o.hashAlg == 1 && o.since == s.since && o.key[47] == 47, "what was in it")
+    expect(t, fromParts(o.name, o.nameLen) == "localhost" && fromParts(o.peer, o.peerLen) == "certificate", "the names")
+    expectEq(t, ticketLeft(&o, 1700000000), 86400)
+    expectEq(t, ticketLeft(&o, 1700086400), 0)
+    expect(t, ticketLeft(&o, 1699999999) <= 0, "from the future")
+
+    local opened = 0
+    for i in 0..n {
+        if openTicket(&keys, &sealed[0], i, &room[0], &o) { opened++ }
+        sealed[i] ^= 1
+        if openTicket(&keys, &sealed[0], n, &room[0], &o) { opened++ }
+        sealed[i] ^= 1
+    }
+    expectEq(t, opened, 0)
+    local others = TlsTicketKeys()
+    expect(t, !openTicket(&others, &sealed[0], n, &room[0], &o), "another server's")
+    keys.rotate()
+    expect(t, openTicket(&keys, &sealed[0], n, &room[0], &o), "after one new key")
+    keys.rotate()
+    expect(t, !openTicket(&keys, &sealed[0], n, &room[0], &o), "after two")
+
+    s.peerLen = MAX_PEER + 1
+    expectEq(t, sealTicket(&keys, &s, &sealed[0]) as i64, 0)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "revocation lists", lists)
+    test(&s, "of CAs", intermediates)
+    test(&s, "lists of a part", parts)
+    test(&s, "OCSP responses", responses)
+    test(&s, "their dates", times)
+    test(&s, "damaged sources", damage)
+    test(&s, "tickets", tickets)
+    return suiteRun(&s)
+}

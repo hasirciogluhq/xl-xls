@@ -69,10 +69,13 @@ export fn extract(alg: i32, salt: *u8, slen: usize, ikm: *u8, ilen: usize, out: 
     }
 }
 
-/// HKDF-Expand (RFC 5869 section 2.3): T(i) = HMAC(prk, T(i-1) || info || i). `info` is at most 128 bytes.
+/// The longest info of `expandLabel`: 3 bytes, "tls13 " and a label of at most 30, 1 byte, and a context of at most 255.
+define MAX_INFO = 296
+
+/// HKDF-Expand (RFC 5869 section 2.3): T(i) = HMAC(prk, T(i-1) || info || i). `info` is at most MAX_INFO bytes.
 fn expand(alg: i32, prk: *u8, info: *u8, ilen: usize, out: *u8, len: usize) {
     local hl = digestLen(alg)
-    local buf: [u8; 64 + 128 + 1] = [0; 64 + 128 + 1]
+    local buf: [u8; 64 + MAX_INFO + 1] = [0; 64 + MAX_INFO + 1]
     local t: [u8; 64] = [0; 64]
     local tlen: usize = 0
     local done: usize = 0
@@ -93,7 +96,7 @@ fn expand(alg: i32, prk: *u8, info: *u8, ilen: usize, out: *u8, len: usize) {
 /// HKDF-Expand-Label(secret, label, context, length) (RFC 8446 section 7.1): the info is
 /// uint16 length || opaque label<7..255> = "tls13 " + label || opaque context<0..255>. `label` is NUL-terminated.
 export fn expandLabel(alg: i32, secret: *u8, label: *u8, ctx: *u8, clen: usize, out: *u8, len: usize) {
-    local info: [u8; 128] = [0; 128]
+    local info: [u8; MAX_INFO] = [0; MAX_INFO]
     local ll = cstrLen(label)
     info[0] = ((len >> 8) & 0xff) as u8
     info[1] = (len & 0xff) as u8
@@ -111,7 +114,7 @@ export fn deriveSecret(alg: i32, secret: *u8, label: *u8, hash: *u8, out: *u8) {
     expandLabel(alg, secret, label, hash, hl, out, hl)
 }
 
-/// The secrets of RFC 8446 section 7.1 that the handshake needs, without PSK (the early secret has a zero IKM).
+/// The secrets of RFC 8446 section 7.1 that the handshake needs.
 export struct Schedule13 {
     alg: i32
     hl: usize
@@ -120,8 +123,33 @@ export struct Schedule13 {
     master: [u8; 48]
 }
 
-/// Runs the schedule from the (EC)DHE shared secret and the hash of ClientHello..ServerHello.
-export fn schedule13(k: *Schedule13, alg: i32, shared: *u8, slen: usize, helloHash: *u8) {
+/// The binder of the pre-shared key `psk` (HashLen bytes) of a ticket: the proof that a client knows it, over `hash`, the transcript up to
+/// the binders in its ClientHello (RFC 8446 section 4.2.11.2).
+export fn binder13(alg: i32, psk: *u8, hash: *u8, out: *u8) {
+    local none: [u8; 1] = [0; 1]
+    local emptyHash: [u8; 48] = [0; 48]
+    local early: [u8; 48] = [0; 48]
+    local key: [u8; 48] = [0; 48]
+    digest(alg, &none[0], 0, &emptyHash[0])
+    extract(alg, &none[0], 0, psk, digestLen(alg), &early[0])
+    deriveSecret(alg, &early[0], "res binder", &emptyHash[0], &key[0])
+    finished13(alg, &key[0], hash, out)
+}
+
+/// resumption_master_secret from the hash of ClientHello..client Finished.
+export fn resumptionSecret13(k: *Schedule13, hash: *u8, out: *u8) { deriveSecret(k.alg, &k.master[0], "res master", hash, out) }
+
+/// The pre-shared key of the ticket with `nonce[0..n]` (RFC 8446 section 4.6.1).
+export fn ticketKey13(alg: i32, resumption: *u8, nonce: *u8, n: usize, out: *u8) {
+    expandLabel(alg, resumption, "resumption", nonce, n, out, digestLen(alg))
+}
+
+/// The schedule of a full handshake.
+export fn schedule13(k: *Schedule13, alg: i32, shared: *u8, slen: usize, helloHash: *u8) { schedule13(k, alg, nil, shared, slen, helloHash) }
+
+/// Runs the schedule from the pre-shared key `psk` (HashLen bytes; nil: none, which counts as zeros), the (EC)DHE shared secret and the hash
+/// of ClientHello..ServerHello.
+export fn schedule13(k: *Schedule13, alg: i32, psk: *u8, shared: *u8, slen: usize, helloHash: *u8) {
     k.alg = alg
     k.hl = digestLen(alg)
     local zeros: [u8; 48] = [0; 48]
@@ -131,7 +159,7 @@ export fn schedule13(k: *Schedule13, alg: i32, shared: *u8, slen: usize, helloHa
     local derived: [u8; 48] = [0; 48]
     local hs: [u8; 48] = [0; 48]
     digest(alg, &zeros[0], 0, &emptyHash[0])
-    extract(alg, &zeros[0], 0, &zeros[0], k.hl, &early[0])
+    extract(alg, &zeros[0], 0, psk != nil ? psk : &zeros[0], k.hl, &early[0])
     deriveSecret(alg, &early[0], "derived", &emptyHash[0], &derived[0])
     extract(alg, &derived[0], k.hl, shared, slen, &hs[0])
     deriveSecret(alg, &hs[0], "c hs traffic", helloHash, &k.cHs[0])

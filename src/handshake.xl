@@ -13,6 +13,7 @@ from "conn" import refuse, ALERT_UNEXPECTED_MESSAGE
 from "config" import TlsClientConfig
 from "credentials" import TlsCredentials
 from "keys" import Transcript, trUpdate
+from "session" import TicketState
 from "record" import sendRecord, recvRecord, contentCame, passWarning, tooManyWarnings
 from "wire" import emit, emit16, emitBytes, get16, get24, copyBytes
 
@@ -38,6 +39,7 @@ export global HRR_RANDOM: [u8; 32] = [0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 
 export struct Hs {
     buf: *u8
     out: *u8                 // HS_BUF bytes to build a message of ours in
+    ticket: *u8              // a server: TICKET_ROOM bytes for the state in a ticket
     len: usize
     pos: usize
     th: Transcript
@@ -60,6 +62,9 @@ export struct ClientHs {
     group: usize             // and its group
     ems: bool                // TLS 1.2: the server agreed to the extended master secret (RFC 7627)
     named: bool              // server_name was sent
+    offered: bool            // TLS 1.3: the ticket of `cfg.session` was shown
+    accepted: bool           // and the server took it
+    stapled: bool            // TLS 1.2: the server may send a CertificateStatus (RFC 6066 section 8)
 }
 
 /// What the server took from the ClientHello and chose.
@@ -77,6 +82,13 @@ export struct ServerHs {
     ems: bool                // TLS 1.2: the client offered extended_master_secret
     reneg: bool              // TLS 1.2: the client signaled secure renegotiation (RFC 5746)
     pointFormats: bool       // TLS 1.2: the client sent ec_point_formats
+    status: bool             // the client takes a stapled OCSP response (RFC 6066 section 8)
+    dhe: bool                // TLS 1.3: the client can resume with a key exchange (psk_dhe_ke)
+    tickets: *u8             // the identities of pre_shared_key, [u16 length, ticket, u32 age] each; nil: none
+    ticketsLen: usize
+    bindersAt: usize         // where the list of binders starts in the ClientHello, header included
+    chosen: usize            // the number of the ticket that was taken
+    state: TicketState       // and what it holds; later that of the new one
 }
 
 /// The next complete handshake message (header included), or nil with the error in `*err`. Alerts fail. A TLS 1.3
@@ -278,6 +290,14 @@ export fn offerProtocols(out: *u8, n: *usize, list: *Vec<String>) {
         emit(out, n, p.length() as u8)
         emitBytes(out, n, p.asStr().ptr, p.length())
     }
+}
+
+/// Appends the empty server_name extension with which a server says that it used the name; a resumption has none
+/// (RFC 6066 section 3).
+export fn answerName(out: *u8, n: *usize, c: *TlsConn) {
+    if c.serverNameLen == 0 || c.resumed { return }
+    emit16(out, n, 0)
+    emit16(out, n, 0)
 }
 
 /// Appends the extension with the protocol of `c` alone, the answer of a server.
