@@ -1,0 +1,53 @@
+name: ci
+
+# Runs test/run.sh on every host xlang ships for. The compiler and the stdlib come from their GitHub releases (the newest stable,
+# else the newest pre-release) through the xlang toolchain action, cached by the pair of tags.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-off: the macOS runners are too short for now; put this line back in place of the next one to turn them on again.
+        # os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - id: toolchain
+        uses: hasirciogluhq/xlang/.github/actions/toolchain@development
+      - name: QEMU for the kernel test
+        if: matrix.os == 'ubuntu-24.04'
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends qemu-system-x86
+      - name: test/run.sh
+        env:
+          STD: ${{ steps.toolchain.outputs.std }}
+        run: test/run.sh "$(command -v xlc)" "$STD"
+      # The macOS code has no runner for now; at least it must compile and link.
+      - name: Build for macOS
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          STD: ${{ steps.toolchain.outputs.std }}
+        run: |
+          for arch in aarch64 x86_64; do
+            xlc test/e2e/over.xl --target "$arch-apple-darwin" -M "std=$STD" --import std -DfeatureDefaultAllocator=true \
+              -M github.com/hasirciogluhq/xl-xls=src -o "$RUNNER_TEMP/over-$arch"
+          done

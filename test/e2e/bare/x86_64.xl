@@ -1,0 +1,281 @@
+// TLS in a kernel for x86-64: no OS and no network. A client and a server run in one machine, each on its own stack, and hand each
+// other their records through memory; a read that finds nothing switches to the other side. The program supplies pages, entropy, a
+// clock and a console (std/sys/bare), the trusted root and the server key. The boot code is that of the xl-std repository,
+// test/e2e/bare/x86_64.xl. test/run.sh builds it with `--target x86_64-unknown-none` and boots it with
+//   qemu-system-x86_64 -cpu max -m 256 -kernel kernel -display none -serial stdio -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=4
+// The exit code is 33 (16 * 2 + 1) when every check passed.
+from "std/sys" import bareSetPages, bareSetEntropy, bareSetClock, bareSetConsole, sysWriteFile
+from "std/str/string" import String
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsCredentials, TlsTransport, TLS_OK, TLS_1_2, TLS_1_3, TLS_ERR_CERT, TLS_ERR_ALERT
+from "github.com/hasirciogluhq/xl-xls" import tlsLoadCredentialsPem, tlsClientOver, tlsServerOver, tlsRead, tlsWrite, tlsClose, trustSetBundlePem
+from "../tls/fixture" import ecCert, ecKey
+
+/// @spec https://xenbits.xen.org/docs/unstable/misc/pvh.html
+@packed struct PvhNote {
+    nameSize: u32
+    descSize: u32
+    kind: u32
+    name: [u8; 4]
+    entry: fn() -> void
+}
+
+@section(".note.pvh") const pvhNote: PvhNote = PvhNote { nameSize: 4, descSize: 8, kind: 18, name: [b'X', b'e', b'n', 0], entry: start }
+
+define POOL = 33554432
+define BIG = 50000
+
+@align(4096) struct Page { entries: [u64; 512] }
+@align(16) struct Stack { bytes: [u8; 262144] }
+@align(4096) struct Pool { bytes: [u8; POOL] }
+
+global pml4: Page
+global pdpt: Page
+global directory: Page
+global stack: Stack
+global pool: Pool
+global poolUsed: usize = 0
+
+// null, 64-bit code (0x08), data (0x10)
+const gdt: [u64; 3] = [0, 0x00af9a000000ffff, 0x00cf92000000ffff]
+
+declare fn _xl_initAll()
+
+@entry @naked fn start() {
+    __builtin_asm(".code32\ncli\ncld\nmov esp, {0}\nadd esp, 262144", in(sym) stack)
+    // The first entry of the two upper tables, then 512 pages of 2 MiB.
+    __builtin_asm(".code32\nmov eax, {1}\nor eax, 3\nmov [{0}], eax", in(sym) pml4, in(sym) pdpt)
+    __builtin_asm(".code32\nmov eax, {1}\nor eax, 3\nmov [{0}], eax", in(sym) pdpt, in(sym) directory)
+    __builtin_asm(".code32\nmov edi, {0}\nmov eax, 0x83\nmov ecx, 512\n1:\nmov [edi], eax\nadd eax, 0x200000\nadd edi, 8\nsub ecx, 1\njnz 1b",
+                  in(sym) directory)
+    // CR4.PAE and the SSE bits, EFER.LME, then CR0.PG (and CR0.MP).
+    __builtin_asm(".code32\nmov eax, {0}\nmov cr3, eax\nmov eax, cr4\nor eax, 0x620\nmov cr4, eax", in(sym) pml4)
+    __builtin_asm(".code32\nmov ecx, 0xc0000080\nrdmsr\nor eax, 0x100\nwrmsr")
+    __builtin_asm(".code32\nmov eax, cr0\nor eax, 0x80000002\nmov cr0, eax")
+    __builtin_asm(".code32\nsub esp, 8\nmov word ptr [esp], 23\nmov eax, {0}\nmov [esp + 2], eax\nlgdt [esp]", in(sym) gdt)
+    __builtin_asm(".code32\nmov eax, {0}\npush 8\npush eax\nretf", in(sym) start64)
+}
+
+@naked fn start64() {
+    __builtin_asm("mov eax, 16\nmov ds, eax\nmov es, eax\nmov ss, eax\nlea rsp, [rip + {0}]\nadd rsp, 262144\nxor ebp, ebp", in(sym) stack)
+    __builtin_asm("call {0}\n1:\nhlt\njmp 1b", in(sym) kernelMain)
+}
+
+fn outb(port: u16, value: u8) {
+    __builtin_asm("out dx, al", in("rdx") port as u64, in("rax") value as u64)
+}
+
+fn inb(port: u16) -> u8 {
+    local v: u64 = 0
+    __builtin_asm("in al, dx", in("rdx") port as u64, inout("rax") v)
+    return v as u8
+}
+
+fn serial(data: *u8, n: usize) {
+    for i in 0..n {
+        while (inb(0x3fd) & 0x20) == 0 { }
+        outb(0x3f8, data[i])
+    }
+}
+
+/// Ends the machine: QEMU exits with `code * 2 + 1`.
+fn exit(code: u8) {
+    outb(0xf4, code)
+    while true { __builtin_asm("cli\nhlt") }
+}
+
+/// Pages out of a fixed pool that is never given back; `.bss` is zero.
+fn poolMap(size: usize) -> *void {
+    local bytes = (size + 4095) / 4096 * 4096
+    if poolUsed + bytes > POOL { return nil }
+    local p = &pool.bytes[poolUsed]
+    poolUsed += bytes
+    return p as *void
+}
+
+fn poolUnmap(p: *void, size: usize) { }
+
+/// `rdseed rax; setc cl; movzx ecx, cl; ret` in bytes, as the assembler of xlc does not know RDSEED. The page tables above map all
+/// memory as executable.
+/// @spec https://www.felixcloutier.com/x86/rdseed
+const rdseedCode: [u8; 11] = [0x48, 0x0f, 0xc7, 0xf8, 0x0f, 0x92, 0xc1, 0x0f, 0xb6, 0xc9, 0xc3]
+
+/// Random bytes from the CPU, which may run dry for a moment: false when it stays dry.
+fn seed(out: *u8, n: usize) -> bool {
+    for i in 0..n {
+        local v: u64 = 0
+        local ok: u64 = 0
+        for attempt in 0..1000 {
+            __builtin_asm("call {0}", in(sym) rdseedCode, out("rax") v, out("rcx") ok)
+            if ok == 1 { break }
+        }
+        if ok != 1 { return false }
+        out[i] = v as u8
+    }
+    return true
+}
+
+fn now() -> i64 { return 1798156800000000000 }
+
+fn check(what: str, ok: bool) {
+    if ok { return }
+    local line = String("FAIL: ")
+    line.append(what)
+    line.append("\n")
+    sysWriteFile(1, line.ptr, line.length())
+    exit(1)
+}
+
+fn length(s: *u8) -> usize {
+    local n: usize = 0
+    while s[n] != 0 { n++ }
+    return n
+}
+
+/// One direction of the connection: bytes written and not read yet.
+struct Pipe {
+    bytes: [u8; 262144]
+    taken: usize
+    filled: usize
+    closed: bool
+}
+
+global toServer: Pipe
+global toClient: Pipe
+
+/// The stack pointers of the side that waits.
+global clientSp: u64
+global serverSp: u64
+global serverStack: Stack
+
+/// Saves the registers a call must keep, stores the stack pointer in `*save` and continues on the stack `load`.
+/// @abi System V x86-64: rdi, rsi; rbx, rbp and r12 to r15 belong to the caller.
+@naked fn swap(save: *u64, load: u64) {
+    __builtin_asm("push rbx\npush rbp\npush r12\npush r13\npush r14\npush r15\nmov [rdi], rsp\nmov rsp, rsi")
+    __builtin_asm("pop r15\npop r14\npop r13\npop r12\npop rbp\npop rbx\nret")
+}
+
+class End {
+    input: *Pipe
+    output: *Pipe
+    server: bool
+
+    fn init(self, input: *Pipe, output: *Pipe, server: bool) {
+        self.input = input
+        self.output = output
+        self.server = server
+    }
+
+    fn other(self) {
+        if self.server { swap(&serverSp, clientSp) } else { swap(&clientSp, serverSp) }
+    }
+}
+
+impl TlsTransport for End {
+    fn read(self, buf: *u8, n: usize) -> isize {
+        local p = self.input
+        while p.taken == p.filled {
+            if p.closed { return 0 }
+            self.other()
+        }
+        local got: usize = 0
+        while got < n && p.taken < p.filled {
+            buf[got] = p.bytes[p.taken]
+            got++
+            p.taken++
+        }
+        if p.taken == p.filled {
+            p.taken = 0
+            p.filled = 0
+        }
+        return got as isize
+    }
+
+    fn write(self, data: *u8, n: usize) -> bool {
+        local p = self.output
+        if p.filled + n > 262144 { return false }
+        for i in 0..n { p.bytes[p.filled + i] = data[i] }
+        p.filled += n
+        return true
+    }
+}
+
+global credentials: TlsCredentials
+global serverResult: i32
+
+/// Serves one connection after the other and never returns: sends back what it gets until the client closes.
+fn serve() {
+    while true {
+        local end = End(&toServer, &toClient, true)
+        local c: TlsConn = TlsConn { }
+        serverResult = tlsServerOver(&c, &end, &credentials)
+        if serverResult == TLS_OK {
+            local buf: [u8; 4096] = [0; 4096]
+            while true {
+                local n = tlsRead(&c, &buf[0], 4096)
+                if n <= 0 { break }
+                check("server write", tlsWrite(&c, &buf[0], n as usize))
+            }
+            tlsClose(&c)
+        }
+        toClient.closed = true
+        end.other()
+    }
+}
+
+/// Connects with TLS `version`, sends BIG bytes and reads them back; the result of the handshake.
+fn talk(host: *u8, version: u16) -> i32 {
+    toServer.taken = 0
+    toServer.filled = 0
+    toServer.closed = false
+    toClient.taken = 0
+    toClient.filled = 0
+    toClient.closed = false
+    local end = End(&toClient, &toServer, false)
+    local c: TlsConn = TlsConn { }
+    local r = tlsClientOver(&c, &end, host, version, version)
+    if r == TLS_OK {
+        check("version", c.version == version)
+        local buf: [u8; 5000] = [0; 5000]
+        local sent: usize = 0
+        local seen: usize = 0
+        while sent < BIG {
+            for i in 0 as usize..5000 { buf[i] = ((sent + i) * 7) as u8 }
+            check("client write", tlsWrite(&c, &buf[0], 5000))
+            sent += 5000
+        }
+        while seen < BIG {
+            local n = tlsRead(&c, &buf[0], 5000)
+            check("client read", n > 0)
+            for i in 0..n as usize { check("bytes", buf[i] == ((seen + i) * 7) as u8) }
+            seen += n as usize
+        }
+        tlsClose(&c)
+    }
+    toServer.closed = true
+    while !toClient.closed { end.other() }
+    return r
+}
+
+fn kernelMain() {
+    bareSetPages(poolMap, poolUnmap)
+    bareSetEntropy(seed)
+    bareSetClock(now)
+    bareSetConsole(serial)
+    _xl_initAll()
+
+    check("credentials", tlsLoadCredentialsPem(&credentials, ecCert, length(ecCert), ecKey, length(ecKey)) == TLS_OK)
+    // The first switch to the server pops six registers and returns into `serve`, with the stack as after a call.
+    local top = &serverStack.bytes[262144 - 64] as *u64
+    top[6] = serve as u64
+    serverSp = top as u64
+
+    check("no root, no connection", talk("localhost", TLS_1_3) == TLS_ERR_CERT)
+    trustSetBundlePem(ecCert, length(ecCert))
+    check("TLS 1.3", talk("localhost", TLS_1_3) == TLS_OK && serverResult == TLS_OK)
+    check("TLS 1.2", talk("localhost", TLS_1_2) == TLS_OK && serverResult == TLS_OK)
+    check("another name", talk("example.com", TLS_1_3) == TLS_ERR_CERT && serverResult != TLS_OK)
+
+    local done = String("tls without an OS ok\n")
+    sysWriteFile(1, done.ptr, done.length())
+    exit(16)
+}
