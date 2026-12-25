@@ -118,7 +118,7 @@ export fn trustCount() -> usize { return current().certs.length() }
 
 /// Does the subjectAltName of `c` name `host`? An IP literal is compared with the iPAddress entries (4 or 16 bytes) and never with
 /// the DNS names (RFC 9110 section 4.3.5, https://www.rfc-editor.org/rfc/rfc9110#section-4.3.5; RFC 5280 section 4.2.1.6).
-fn coversHost(c: *Cert, host: *u8) -> bool {
+export fn coversHost(c: *Cert, host: *u8) -> bool {
     local text = String(fromC(host))
     switch parseIp(&text) {
         case Option.Some(ip) { return hasIp(c, ip.v6 ? fromParts(&ip.bytes[0], 16) : fromParts(&ip.bytes[12], 4)) }
@@ -128,12 +128,15 @@ fn coversHost(c: *Cert, host: *u8) -> bool {
 }
 
 /// Whether the server certificate `chain[0]` is trusted for `host` at time `now`, with the other certificates it sent as help. A
-/// TRUST_* code.
-export fn trustVerifyChain(chain: *Cert, count: usize, host: *u8, now: i64) -> i32 {
+/// TRUST_* code. The anchors are `roots`, or those of the process when it is nil.
+export fn trustVerifyServer(chain: *Cert, count: usize, host: *u8, roots: *RootStore, now: i64) -> i32 {
     if count == 0 { return TRUST_EMPTY_CHAIN }
     if !coversHost(&chain[0], host) { return TRUST_BAD_HOST }
-    return verifyPath(chain, count, current(), FOR_SERVERS, now)
+    return verifyPath(chain, count, roots != nil ? roots : current(), FOR_SERVERS, now)
 }
+
+/// `trustVerifyServer` with the anchors of the process.
+export fn trustVerifyChain(chain: *Cert, count: usize, host: *u8, now: i64) -> i32 { return trustVerifyServer(chain, count, host, nil, now) }
 
 export fn trustErrorText(code: i32) -> *u8 {
     switch code {
@@ -144,7 +147,7 @@ export fn trustErrorText(code: i32) -> *u8 {
         case TRUST_UNKNOWN_ISSUER { return "certificate chain does not lead to a trusted root" }
         case TRUST_BAD_SIGNATURE { return "certificate signature is invalid" }
         case TRUST_NOT_CA { return "issuer certificate is not a CA" }
-        case TRUST_EMPTY_CHAIN { return "server sent no certificate" }
+        case TRUST_EMPTY_CHAIN { return "the peer sent no certificate" }
         case TRUST_PURPOSE { return "certificate is not meant for this use" }
         case TRUST_NAME_CONSTRAINT { return "a CA of the chain is not allowed to issue for this name" }
         case TRUST_CRITICAL { return "certificate has an unknown critical extension" }

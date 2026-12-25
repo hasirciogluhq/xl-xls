@@ -1,14 +1,34 @@
 // xl-xls/client13: the TLS 1.3 client after ServerHello (RFC 8446 section 2, full handshake without PSK):
 // EncryptedExtensions, [CertificateRequest], Certificate, CertificateVerify, Finished from the server; then the
-// compatibility ChangeCipherSpec (appendix D.4), an empty Certificate when one was requested (client certificates
-// are not supported), and the client Finished.
-from "x509/cert" import Cert
-from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_SIGNATURE, TLS_ERR_FINISHED, TLS_ERR_UNSUPPORTED
+// compatibility ChangeCipherSpec (appendix D.4), our Certificate and CertificateVerify when one was requested, and Finished.
+from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_FINISHED
+from "credentials" import TlsCredentials
 from "keys" import Schedule13, schedule13, appSecrets13, finished13, trHash, trUpdate
 from "record" import install13
-from "handshake" import Hs, ClientHs, MAX_CERTS, nextHs, sendHs, sendCcs, kexShared, readChain
-from "sign" import schemeAlg, verifySigned, verifyContent13
-from "wire" import get16, get24, ctEq
+from "handshake" import Hs, ClientHs, nextHs, sendHs, sendCcs, kexShared, atBoundary, readProtocol
+from "auth" import Chain, readCertificate, checkChain, checkVerify, readRequest, sendCertificate, sendVerify
+from "sign" import pickScheme
+from "wire" import get16, ctEq
+
+/// Reads the EncryptedExtensions `b[0..n]`. Only extensions that answer the ClientHello may come (section 4.2).
+fn readExtensions(c: *TlsConn, ch: *ClientHs, b: *u8, n: usize) -> i32 {
+    if n < 2 || 2 + get16(b) != n { return TLS_ERR_PROTOCOL }
+    local at: usize = 2
+    while at + 4 <= n {
+        local et = get16(&b[at])
+        local el = get16(&b[at + 2])
+        at += 4
+        if at + el > n { return TLS_ERR_PROTOCOL }
+        if et == 16 {
+            local r = readProtocol(c, &ch.cfg.protocols, &b[at], el)
+            if r != TLS_OK { return r }
+        } else if et != 0 && et != 10 {                          // server_name and supported_groups say nothing we need
+            return TLS_ERR_PROTOCOL
+        }
+        at += el
+    }
+    return at == n ? TLS_OK : TLS_ERR_PROTOCOL
+}
 
 export fn client13(c: *TlsConn, h: *Hs, ch: *ClientHs) -> i32 {
     local shared: [u8; 48] = [0; 48]
@@ -22,61 +42,67 @@ export fn client13(c: *TlsConn, h: *Hs, ch: *ClientHs) -> i32 {
     install13(c, &k.sHs[0], false)
     install13(c, &k.cHs[0], true)
 
-    local chain: [Cert; MAX_CERTS] = [Cert { }; MAX_CERTS]
-    local chainLen: usize = 0
-    local sawCert = false
-    local sawVerify = false
-    local certRequested = false
+    // The messages come in this order and no other (section 2).
     local err: i32 = TLS_OK
-    while true {
-        local m = nextHs(c, h, &err)
-        if m == nil { return err }
-        local mb = &m[4]
-        local bl = h.msgLen - 4
-        if m[0] == 8 {
-            // EncryptedExtensions: nothing offered changes what we do
-        } else if m[0] == 13 {
-            certRequested = true
-        } else if m[0] == 11 {
-            if bl < 4 { return TLS_ERR_PROTOCOL }
-            local p = 1 + (mb[0] as usize)                     // skip certificate_request_context
-            if p + 3 > bl || p + 3 + get24(&mb[p]) != bl { return TLS_ERR_PROTOCOL }
-            local r = readChain(c, &mb[p + 3], bl - p - 3, true, ch.host, &chain[0], &chainLen)
-            if r != TLS_OK { return r }
-            sawCert = true
-        } else if m[0] == 15 {
-            if !sawCert || bl < 4 { return TLS_ERR_PROTOCOL }
-            local scheme = get16(&mb[0])
-            local sl = get16(&mb[2])
-            if 4 + sl != bl { return TLS_ERR_PROTOCOL }
-            if schemeAlg(scheme, &chain[0], true) == 0 { return TLS_ERR_UNSUPPORTED }
-            local content: [u8; 98 + 48] = [0; 98 + 48]
-            trHash(&h.th, &th[0])
-            local cl = verifyContent13(&th[0], hl, &content[0])
-            if !verifySigned(&chain[0], scheme, true, &content[0], cl, &mb[4], sl) { return TLS_ERR_SIGNATURE }
-            sawVerify = true
-        } else if m[0] == 20 {
-            if !sawVerify || bl != hl { return TLS_ERR_PROTOCOL }
-            local want: [u8; 48] = [0; 48]
-            trHash(&h.th, &th[0])
-            finished13(c.hashAlg, &k.sHs[0], &th[0], &want[0])
-            if !ctEq(&want[0], mb, hl) { return TLS_ERR_FINISHED }
-            trUpdate(&h.th, m, h.msgLen)
-            break
-        } else {
-            return TLS_ERR_PROTOCOL
-        }
+    local m = nextHs(c, h, &err)
+    if m == nil { return err }
+    if m[0] != 8 { return TLS_ERR_PROTOCOL }
+    local r = readExtensions(c, ch, &m[4], h.msgLen - 4)
+    if r != TLS_OK { return r }
+    trUpdate(&h.th, m, h.msgLen)
+    m = nextHs(c, h, &err)
+    if m == nil { return err }
+
+    local requested = m[0] == 13
+    local own: *TlsCredentials = nil
+    local scheme: usize = 0
+    if requested {
+        local list: *u8 = nil
+        local listLen: usize = 0
+        r = readRequest(c, m, h.msgLen, &list, &listLen)
+        if r != TLS_OK { return r }
+        own = ch.cfg.credentials
+        if own != nil { scheme = pickScheme(own.key.keyType, list, listLen, true) }
+        if scheme == 0 { own = nil }                              // an empty Certificate says that there is none
         trUpdate(&h.th, m, h.msgLen)
+        m = nextHs(c, h, &err)
+        if m == nil { return err }
     }
+
+    if m[0] != 11 { return TLS_ERR_PROTOCOL }
+    local chain: Chain = Chain { }
+    r = readCertificate(c, m, h.msgLen, &chain)
+    if r != TLS_OK { return r }
+    if chain.count == 0 { return TLS_ERR_PROTOCOL }
+    r = checkChain(c, &chain, ch.host, ch.cfg.roots)
+    if r != TLS_OK { return r }
+    trUpdate(&h.th, m, h.msgLen)
+
+    m = nextHs(c, h, &err)
+    if m == nil { return err }
+    if m[0] != 15 { return TLS_ERR_PROTOCOL }
+    r = checkVerify(c, h, m, h.msgLen, &chain.certs[0], true)
+    if r != TLS_OK { return r }
+    trUpdate(&h.th, m, h.msgLen)
+
+    m = nextHs(c, h, &err)
+    if m == nil { return err }
+    if m[0] != 20 || h.msgLen != 4 + hl || !atBoundary(h) { return TLS_ERR_PROTOCOL }
+    local want: [u8; 48] = [0; 48]
+    trHash(&h.th, &th[0])
+    finished13(c.hashAlg, &k.sHs[0], &th[0], &want[0])
+    if !ctEq(&want[0], &m[4], hl) { return TLS_ERR_FINISHED }
+    trUpdate(&h.th, m, h.msgLen)
 
     // application secrets from the transcript through the server Finished, then our flight
     local cAp: [u8; 48] = [0; 48]
     local sAp: [u8; 48] = [0; 48]
     trHash(&h.th, &th[0])
     appSecrets13(&k, &th[0], &cAp[0], &sAp[0])
-    if certRequested {
-        local empty: [u8; 8] = [11, 0, 0, 4, 0, 0, 0, 0]
-        if !sendHs(c, h, &empty[0], 8) { return TLS_ERR_IO }
+    if requested && !sendCertificate(c, h, own) { return TLS_ERR_IO }
+    if own != nil {
+        r = sendVerify(c, h, own, scheme, false)
+        if r != TLS_OK { return r }
     }
     local fin: [u8; 4 + 48] = [0; 4 + 48]
     fin[0] = 20

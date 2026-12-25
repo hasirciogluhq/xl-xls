@@ -1,0 +1,218 @@
+// xl-xls/auth: how one side proves who it is and the other one checks it, the same for clients and servers: the Certificate message
+// (RFC 8446 section 4.4.2, RFC 5246 section 7.4.2), CertificateVerify (RFC 8446 section 4.4.3, RFC 5246 section 7.4.8) and the
+// CertificateRequest that a server sends to clients (RFC 8446 section 4.3.2, RFC 5246 section 7.4.4).
+from "std/sys" import sysClockSeconds, sysMap
+from "std/str" import fromParts
+from "std/crypto/hash/digest" import DIGEST_SHA256, DIGEST_SHA384
+from "x509/cert" import Cert, parse
+from "x509/roots" import RootStore
+from "x509/path" import verifyPath, FOR_CLIENTS, TRUST_MALFORMED, TRUST_EMPTY_CHAIN
+from "truststore" import trustVerifyServer
+from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_CERT, TLS_ERR_CLOCK, TLS_ERR_SIGNATURE, TLS_ERR_UNSUPPORTED
+from "conn" import TLS_ERR_MEMORY, TLS_1_3
+from "config" import TlsServerConfig
+from "credentials" import TlsCredentials
+from "keys" import trHash, trHashOf
+from "handshake" import Hs, MAX_CERTS, sendHs
+from "sign" import schemeAlg, schemeHash, verifySigned, verifySignedHash, verifyContent13, signWith, signHash, offerSchemes, offerSchemes12
+from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, get16, get24, copyBytes
+
+/// The certificates a peer sent, its own first. They point into the handshake buffer.
+export struct Chain {
+    certs: [Cert; MAX_CERTS]
+    count: usize
+}
+
+// ---- our side ----------------------------------------------------------------------------------------------------
+
+/// Sends the Certificate message with the chain of `cr`, or an empty one when `cr` is nil.
+export fn sendCertificate(c: *TlsConn, h: *Hs, cr: *TlsCredentials) -> bool {
+    local out = h.out
+    local v13 = c.version == TLS_1_3
+    local n: usize = 0
+    emit(out, &n, 11)
+    emit24(out, &n, 0)
+    if v13 { emit(out, &n, 0) }                                 // certificate_request_context: empty in the handshake
+    local listAt = n
+    emit24(out, &n, 0)
+    if cr != nil && v13 {
+        emitBytes(out, &n, cr.list, cr.listLen)
+    } else if cr != nil {
+        // the same entries without the extensions of each certificate
+        local at: usize = 0
+        while at < cr.listLen {
+            local size = 3 + get24(&cr.list[at])
+            emitBytes(out, &n, &cr.list[at], size)
+            at += size + 2
+        }
+    }
+    patch24(out, listAt, n - listAt - 3)
+    patch24(out, 1, n - 4)
+    return sendHs(c, h, out, n)
+}
+
+/// Sends the CertificateVerify over everything so far. In TLS 1.2 only clients send one.
+export fn sendVerify(c: *TlsConn, h: *Hs, cr: *TlsCredentials, scheme: usize, server: bool) -> i32 {
+    local sig: [u8; 512] = [0; 512]
+    local sigLen: usize = 0
+    if c.version == TLS_1_3 {
+        local th: [u8; 48] = [0; 48]
+        local hl = trHash(&h.th, &th[0])
+        local content: [u8; 98 + 48] = [0; 98 + 48]
+        local cl = verifyContent13(server, &th[0], hl, &content[0])
+        sigLen = signWith(&cr.key, scheme, &content[0], cl, &sig[0])
+    } else {
+        local th: [u8; 48] = [0; 48]
+        local hl = trHashOf(&h.th, schemeHash(scheme), &th[0])
+        sigLen = signHash(&cr.key, scheme, &th[0], hl, &sig[0])
+    }
+    if sigLen == 0 { return TLS_ERR_SIGNATURE }
+    local n: usize = 0
+    emit(h.out, &n, 15)
+    emit24(h.out, &n, 4 + sigLen)
+    emit16(h.out, &n, scheme)
+    emit16(h.out, &n, sigLen)
+    emitBytes(h.out, &n, &sig[0], sigLen)
+    return sendHs(c, h, h.out, n) ? TLS_OK : TLS_ERR_IO
+}
+
+/// Asks the client for a certificate. No CA names are sent, so the client shows whatever certificate it was given.
+export fn sendRequest(c: *TlsConn, h: *Hs) -> bool {
+    local out = h.out
+    local n: usize = 0
+    emit(out, &n, 13)
+    emit24(out, &n, 0)
+    if c.version == TLS_1_3 {
+        emit(out, &n, 0)                                        // certificate_request_context
+        local extAt = n
+        emit16(out, &n, 0)
+        emit16(out, &n, 13)                                     // signature_algorithms
+        local at = n
+        n += 4
+        local size = offerSchemes(&out[n])
+        n += size
+        patch16(out, at, size + 2)
+        patch16(out, at + 2, size)
+        patch16(out, extAt, n - extAt - 2)
+    } else {
+        emit(out, &n, 2)                                        // certificate_types: ecdsa_sign, rsa_sign
+        emit(out, &n, 64)
+        emit(out, &n, 1)
+        local size = offerSchemes12(&out[n + 2])
+        emit16(out, &n, size)
+        n += size
+        emit16(out, &n, 0)                                      // certificate_authorities
+    }
+    patch24(out, 1, n - 4)
+    return sendHs(c, h, out, n)
+}
+
+/// The signature_algorithms of the CertificateRequest `m[0..len]` (header included), as a pointer and a length.
+export fn readRequest(c: *TlsConn, m: *u8, len: usize, list: **u8, listLen: *usize) -> i32 {
+    local b = &m[4]
+    local bl = len - 4
+    *listLen = 0
+    if c.version != TLS_1_3 {
+        // certificate_types<1..2^8-1>, supported_signature_algorithms<2..2^16-2>, certificate_authorities<0..2^16-1>
+        if bl < 1 { return TLS_ERR_PROTOCOL }
+        local at = 1 + b[0] as usize
+        if at + 2 > bl { return TLS_ERR_PROTOCOL }
+        *listLen = get16(&b[at])
+        *list = &b[at + 2]
+        at += 2 + *listLen
+        return at + 2 <= bl && at + 2 + get16(&b[at]) == bl ? TLS_OK : TLS_ERR_PROTOCOL
+    }
+    // an empty context during the handshake, then extensions, of which signature_algorithms must be one
+    if bl < 3 || b[0] != 0 || 3 + get16(&b[1]) != bl { return TLS_ERR_PROTOCOL }
+    local at: usize = 3
+    while at + 4 <= bl {
+        local el = get16(&b[at + 2])
+        if at + 4 + el > bl { return TLS_ERR_PROTOCOL }
+        if get16(&b[at]) == 13 {
+            if el < 2 || 2 + get16(&b[at + 4]) != el { return TLS_ERR_PROTOCOL }
+            *list = &b[at + 6]
+            *listLen = el - 2
+        }
+        at += 4 + el
+    }
+    return at == bl && *listLen > 0 ? TLS_OK : TLS_ERR_PROTOCOL
+}
+
+// ---- the peer's side ---------------------------------------------------------------------------------------------
+
+/// Reads the Certificate message `m[0..len]` (header included). The peer's own certificate is also kept in `c.peer`. A list without a
+/// certificate is no error here.
+export fn readCertificate(c: *TlsConn, m: *u8, len: usize, chain: *Chain) -> i32 {
+    local v13 = c.version == TLS_1_3
+    local at: usize = v13 ? 5 : 4
+    if len < at + 3 || (v13 && m[4] != 0) || at + 3 + get24(&m[at]) != len { return TLS_ERR_PROTOCOL }
+    at += 3
+    chain.count = 0
+    while at < len {
+        if at + 3 > len { return TLS_ERR_PROTOCOL }
+        local size = get24(&m[at])
+        at += 3
+        if at + size > len { return TLS_ERR_PROTOCOL }
+        if chain.count >= MAX_CERTS { return TLS_ERR_CERT }
+        if !parse(&chain.certs[chain.count], fromParts(&m[at], size)) {
+            c.trust = TRUST_MALFORMED
+            return TLS_ERR_CERT
+        }
+        if chain.count == 0 {
+            c.peer = sysMap(size) as *u8
+            if c.peer == nil { return TLS_ERR_MEMORY }
+            copyBytes(c.peer, &m[at], size)
+            c.peerLen = size
+        }
+        chain.count++
+        at += size
+        if v13 {
+            // the extensions of this certificate; none was asked for that matters
+            if at + 2 > len || at + 2 + get16(&m[at]) > len { return TLS_ERR_PROTOCOL }
+            at += 2 + get16(&m[at])
+        }
+    }
+    return TLS_OK
+}
+
+/// Whether the chain is trusted: for the server `host` when it is not nil, else as a client's. `roots` nil: those of the process.
+export fn checkChain(c: *TlsConn, chain: *Chain, host: *u8, roots: *RootStore) -> i32 {
+    local now = sysClockSeconds()
+    if now < 0 { return TLS_ERR_CLOCK }
+    c.trust = host != nil ? trustVerifyServer(&chain.certs[0], chain.count, host, roots, now)
+                          : verifyPath(&chain.certs[0], chain.count, roots, FOR_CLIENTS, now)
+    return c.trust != 0 ? TLS_ERR_CERT : TLS_OK
+}
+
+/// A server: reads and checks the Certificate `m[0..len]` of a client. It may be empty unless `cfg.clientRequired`.
+export fn readClient(c: *TlsConn, m: *u8, len: usize, chain: *Chain, cfg: *TlsServerConfig) -> i32 {
+    local r = readCertificate(c, m, len, chain)
+    if r != TLS_OK { return r }
+    if chain.count > 0 { return checkChain(c, chain, nil, cfg.clientRoots) }
+    if !cfg.clientRequired { return TLS_OK }
+    c.trust = TRUST_EMPTY_CHAIN
+    return TLS_ERR_CERT
+}
+
+/// Checks the CertificateVerify `m[0..len]` (header included) of the owner of `leaf`, a server or a client, over everything before it.
+export fn checkVerify(c: *TlsConn, h: *Hs, m: *u8, len: usize, leaf: *Cert, server: bool) -> i32 {
+    if len < 8 || 8 + get16(&m[6]) != len { return TLS_ERR_PROTOCOL }
+    local scheme = get16(&m[4])
+    local v13 = c.version == TLS_1_3
+    if schemeAlg(scheme, leaf, v13) == 0 { return TLS_ERR_UNSUPPORTED }
+    local th: [u8; 48] = [0; 48]
+    local ok = false
+    if v13 {
+        local hl = trHash(&h.th, &th[0])
+        local content: [u8; 98 + 48] = [0; 98 + 48]
+        local cl = verifyContent13(server, &th[0], hl, &content[0])
+        ok = verifySigned(leaf, scheme, true, &content[0], cl, &m[8], len - 8)
+    } else {
+        // The transcript runs with these two hashes only, and `sendRequest` offers no others.
+        local alg = schemeHash(scheme)
+        if scheme == 0x0807 || (alg != DIGEST_SHA256 && alg != DIGEST_SHA384) { return TLS_ERR_UNSUPPORTED }
+        local hl = trHashOf(&h.th, alg, &th[0])
+        ok = verifySignedHash(leaf, scheme, &th[0], hl, &m[8], len - 8)
+    }
+    return ok ? TLS_OK : TLS_ERR_SIGNATURE
+}

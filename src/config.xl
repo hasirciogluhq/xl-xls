@@ -1,0 +1,55 @@
+// xl-xls/config: what a client or a server wants from its connections. The functions whose name ends in
+// `With` take one; the others use the defaults below.
+//
+// A configuration is only read during a handshake, so any number of threads can use the same one at once.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "conn" import TLS_1_2, TLS_1_3
+from "credentials" import TlsCredentials
+from "x509/roots" import RootStore
+
+/// @ownership borrows `roots` and `credentials`, which must live as long as the configuration is used.
+export class TlsClientConfig {
+    minVersion: u16                      // TLS_1_2
+    maxVersion: u16                      // TLS_1_3
+    protocols: Vec<String>               // application protocols (ALPN, RFC 7301), the most wanted first: "h2", "http/1.1", "postgresql"
+    roots: *RootStore                    // the CAs to trust; nil: those of the process (`truststore`)
+    credentials: *TlsCredentials         // the certificate to show to a server that asks for one; nil: none
+
+    fn init(self) {
+        self.minVersion = TLS_1_2
+        self.maxVersion = TLS_1_3
+        self.protocols = Vec<String>()
+        self.roots = nil
+        self.credentials = nil
+    }
+}
+
+/// @ownership borrows the credentials and `clientRoots`, which must live as long as the configuration is used.
+export class TlsServerConfig {
+    minVersion: u16                      // TLS_1_2
+    maxVersion: u16                      // TLS_1_3
+    /// Certificates with their keys. The client gets the first one that names the server it asked for (SNI, RFC 6066 section 3) and
+    /// whose key it can check; when none names it, the first one it can check. The versions in a `TlsCredentials` do not count here.
+    credentials: Vec<*TlsCredentials>
+    protocols: Vec<String>               // ALPN, the most wanted first; a client that offers only others is refused (RFC 7301 section 3.2)
+    clientRoots: *RootStore              // asks clients for a certificate of one of these CAs; nil: does not ask
+    clientRequired: bool                 // true: a client without a certificate is refused
+
+    fn init(self) {
+        self.minVersion = TLS_1_2
+        self.maxVersion = TLS_1_3
+        self.credentials = Vec<*TlsCredentials>()
+        self.protocols = Vec<String>()
+        self.clientRoots = nil
+        self.clientRequired = true
+    }
+
+    /// The configuration of a server with one certificate, and the versions set in it.
+    fn init(self, credentials: *TlsCredentials) {
+        self.init()
+        self.minVersion = credentials.minVersion
+        self.maxVersion = credentials.maxVersion
+        self.credentials.push(credentials)
+    }
+}

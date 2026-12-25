@@ -51,6 +51,26 @@ if tlsAccept(listener, &credentials, &c) == TLS_OK {
 }
 ```
 
+## Choices
+
+`TlsClientConfig` and `TlsServerConfig` say what a connection should be. The functions whose name ends in `With` take one.
+
+```xlang
+local own = TlsClientConfig()
+own.protocols.push(String("h2"))                    // ALPN; `tlsProtocol(&c)` is what the server chose
+own.roots = &roots                                  // a RootStore; nil: the roots of the process
+own.credentials = &certificate                      // shown to a server that asks for a certificate
+tlsConnectHostWith(&c, "example.com", 443, &own)
+
+local config = TlsServerConfig()
+config.credentials.push(&first)                     // the first one that names the server the client asked for (SNI) is used
+config.credentials.push(&second)
+config.clientRoots = &staff                         // clients need a certificate of these CAs (`clientRequired`)
+tlsAcceptWith(listener, &config, &c)                // then `tlsPeerCertificate(&c)`, `tlsServerName(&c)`
+```
+
+A handshake that fails tells the other side why, with the alert of RFC 8446 section 6.2.
+
 ## Any stream
 
 `tlsClientOver` and `tlsServerOver` run on a `TlsTransport`, an interface with `read` and `write`: a connection that starts in plain
@@ -78,11 +98,11 @@ needs a stdlib with `std/sys/bare` (newer than 1.9.0).
 | Suites, TLS 1.3 | `CHACHA20_POLY1305_SHA256`, `AES_128_GCM_SHA256`, `AES_256_GCM_SHA384` |
 | Suites, TLS 1.2 | the same ciphers with `ECDHE_ECDSA` and `ECDHE_RSA`; extended master secret |
 | Key exchange | X25519, P-256, P-384; HelloRetryRequest in both roles |
-| Certificates of a server | ECDSA P-256, P-384 and P-521, Ed25519, RSA of 2048 to 4096 bits; `TlsCredentials` takes ECDSA P-256 and P-384 and RSA |
+| Certificates | ECDSA P-256, P-384 and P-521, Ed25519, RSA of 2048 to 4096 bits; `TlsCredentials` takes ECDSA P-256 and P-384 and RSA |
+| Choices | ALPN (RFC 7301), a certificate by server name (SNI), certificates of clients in both roles |
 | Validation | RFC 5280: a path to a root is found whatever the order of the certificates sent; dates, `basicConstraints`, `keyUsage`, `extendedKeyUsage`, name constraints; a critical extension that is not known is refused, SHA-1 and MD5 too |
 
-Not yet: X25519MLKEM768, client certificates, ALPN, session resumption, Ed25519 keys for a server, a choice of certificate by server
-name, revocation (OCSP, CRL).
+Not yet: X25519MLKEM768, session resumption, Ed25519 keys of our own, revocation (OCSP, CRL).
 
 Never: SSL 3, TLS 1.0 and 1.1, RSA key transport, CBC suites, RC4, renegotiation, compression.
 
@@ -94,11 +114,13 @@ Never: SSL 3, TLS 1.0 and 1.1, RSA key transport, CBC suites, RC4, renegotiation
 | `src/socket.xl` | client and server on TCP sockets |
 | `src/client.xl`, `client13.xl`, `client12.xl` | the client: ClientHello and ServerHello, then each version |
 | `src/server.xl`, `server13.xl`, `server12.xl` | the server, the same way |
-| `src/handshake.xl` | handshake messages, key exchange, certificate lists |
+| `src/config.xl` | what a client and a server want |
+| `src/handshake.xl` | handshake messages, key exchange, ALPN |
+| `src/auth.xl` | certificate messages and the proof of the key, for both sides |
 | `src/record.xl` | records, `tlsRead`, `tlsWrite`, `tlsClose` |
 | `src/keys.xl`, `src/sign.xl` | transcripts and key derivation; signature schemes |
 | `src/conn.xl`, `src/wire.xl`, `src/names.xl` | connection state, result codes and suites; bytes; IANA names |
-| `src/credentials.xl`, `src/truststore.xl` | certificate and key of a server; the roots of the process |
+| `src/credentials.xl`, `src/truststore.xl` | a certificate with its key; the roots of the process |
 | `src/x509/der.xl`, `cert.xl` | DER; one certificate: its fields, names and signature |
 | `src/x509/path.xl`, `roots.xl` | validation of a chain; a set of trusted roots |
 

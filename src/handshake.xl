@@ -1,17 +1,17 @@
 // xl-xls/handshake: the pieces both sides and both versions share: the handshake message reader (`Hs`, `nextHs`,
 // `sendHs`), the ECDHE key exchange over the named groups x25519, secp256r1 and secp384r1 (RFC 8446 section 4.2.7,
-// RFC 8422 section 5.1.1; points uncompressed, RFC 8446 section 4.2.8.2), and the certificate list reader of the
-// client.
-from "std/sys" import sysRandom, sysClockSeconds
+// RFC 8422 section 5.1.1; points uncompressed, RFC 8446 section 4.2.8.2), and the application protocol (ALPN).
+from "std/sys" import sysRandom
 from "std/crypto/kex/x25519" import x25519, x25519Base
 from "std/crypto/sig/ecdsa" import ecdsaKeypair, ecdhShared, ECDSA_P256, ECDSA_P384
-from "std/str" import fromParts
-from "x509/cert" import Cert, parse
-from "truststore" import trustVerifyChain, TRUST_MALFORMED
-from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_CERT, TLS_ERR_CLOCK, TLS_1_2
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "conn" import TlsConn, TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_ALPN, TLS_1_2
+from "config" import TlsClientConfig
+from "credentials" import TlsCredentials
 from "keys" import Transcript, trUpdate
 from "record" import sendRecord, recvRecord
-from "wire" import get16, get24, copyBytes
+from "wire" import emit, emit16, emitBytes, get16, get24, copyBytes
 
 export define HS_BUF = 65536
 export define MAX_CERTS = 8
@@ -27,6 +27,7 @@ export global HRR_RANDOM: [u8; 32] = [0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 
 /// Handshake reassembly: records are appended to `buf`, messages are taken from `pos`.
 export struct Hs {
     buf: *u8
+    out: *u8                 // HS_BUF bytes to build a message of ours in
     len: usize
     pos: usize
     th: Transcript
@@ -36,6 +37,7 @@ export struct Hs {
 
 /// What the client keeps between its ClientHello and the rest of the handshake.
 export struct ClientHs {
+    cfg: *TlsClientConfig
     host: *u8
     random: [u8; 32]
     serverRandom: [u8; 32]
@@ -57,6 +59,7 @@ export struct ServerHs {
     shareLen: usize          // 0: it sent none the server can use
     retried: bool            // TLS 1.3: this is the ClientHello that answers our HelloRetryRequest
     group: usize             // the (EC)DHE group
+    credentials: *TlsCredentials
     scheme: usize            // the signature scheme
     ems: bool                // TLS 1.2: the client offered extended_master_secret
     reneg: bool              // TLS 1.2: the client signaled secure renegotiation (RFC 5746)
@@ -119,6 +122,10 @@ export fn nextHs(c: *TlsConn, h: *Hs, err: *i32) -> *u8 {
     return nil
 }
 
+/// Whether every byte received so far belongs to a message that was taken. A record must not hold handshake data from both sides of a
+/// key change (RFC 8446 section 5.1): what is left over came under the old keys, and would be read as if it had come under the new.
+export fn atBoundary(h: *Hs) -> bool { return h.pos == h.len }
+
 /// Sends one handshake message (header included), adding it to the transcript.
 export fn sendHs(c: *TlsConn, h: *Hs, msg: *u8, n: usize) -> bool {
     trUpdate(&h.th, msg, n)
@@ -179,31 +186,83 @@ export fn kexShared(k: *Kex, peer: *u8, plen: usize, out: *u8) -> usize {
     return size
 }
 
-// ---- certificates (client) -----------------------------------------------------------------------------------
+// ---- ALPN (RFC 7301) -----------------------------------------------------------------------------------------
 
-/// Parses the certificate_list `p[0..n]` of a Certificate message into `chain` and validates it for `host`. TLS 1.3
-/// entries carry a per-certificate extensions block after the DER (RFC 8446 section 4.4.2), TLS 1.2 entries do not
-/// (RFC 5246 section 7.4.2). Sets `c.trust`; returns TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_CERT or TLS_ERR_CLOCK.
-export fn readChain(c: *TlsConn, p: *u8, n: usize, v13: bool, host: *u8, chain: *Cert, count: *usize) -> i32 {
-    local at: usize = 0
-    *count = 0
-    while at < n {
-        if at + 3 > n { return TLS_ERR_PROTOCOL }
-        local cl = get24(&p[at])
-        at += 3
-        if at + cl > n || (v13 && at + cl + 2 > n) { return TLS_ERR_PROTOCOL }
-        if *count >= MAX_CERTS { return TLS_ERR_CERT }
-        if !parse(&chain[*count], fromParts(&p[at], cl)) {
-            c.trust = TRUST_MALFORMED
-            return TLS_ERR_CERT
-        }
-        *count += 1
-        at += cl
-        if v13 { at += 2 + get16(&p[at]) }                   // per-certificate extensions are ignored
+/// Whether every name of `list` can be sent: 1 to 255 bytes each (section 3.1), and together no more than a ClientHello has room for.
+export fn protocolsFit(list: *Vec<String>) -> bool {
+    local total: usize = 0
+    for p in *list {
+        if p.length() == 0 || p.length() > 255 { return false }
+        total += 1 + p.length()
     }
-    if at != n || *count == 0 { return TLS_ERR_PROTOCOL }
-    local now = sysClockSeconds()
-    if now < 0 { return TLS_ERR_CLOCK }
-    c.trust = trustVerifyChain(chain, *count, host, now)
-    return c.trust != 0 ? TLS_ERR_CERT : TLS_OK
+    return total <= 4096
+}
+
+/// Appends the extension with the names of `list`.
+export fn offerProtocols(out: *u8, n: *usize, list: *Vec<String>) {
+    local size: usize = 0
+    for p in *list { size += 1 + p.length() }
+    emit16(out, n, 16)
+    emit16(out, n, size + 2)
+    emit16(out, n, size)
+    for p in *list {
+        emit(out, n, p.length() as u8)
+        emitBytes(out, n, p.asStr().ptr, p.length())
+    }
+}
+
+/// Appends the extension with the protocol of `c` alone, the answer of a server.
+export fn answerProtocol(out: *u8, n: *usize, c: *TlsConn) {
+    emit16(out, n, 16)
+    emit16(out, n, c.protocolLen + 3)
+    emit16(out, n, c.protocolLen + 1)
+    emit(out, n, c.protocolLen as u8)
+    emitBytes(out, n, &c.protocol[0], c.protocolLen)
+}
+
+fn sameBytes(p: *String, b: *u8, n: usize) -> bool {
+    if p.length() != n { return false }
+    local s = p.asStr()
+    for i in 0..n { if s.ptr[i] != b[i] { return false } }
+    return true
+}
+
+fn setProtocol(c: *TlsConn, b: *u8, n: usize) {
+    copyBytes(&c.protocol[0], b, n)
+    c.protocolLen = n
+}
+
+/// A client: takes the server's answer, the extension body `e[0..el]`, which holds exactly one of the names offered in `list`.
+export fn readProtocol(c: *TlsConn, list: *Vec<String>, e: *u8, el: usize) -> i32 {
+    if el < 4 || get16(e) != el - 2 || e[2] as usize != el - 3 { return TLS_ERR_PROTOCOL }
+    for p in *list {
+        if sameBytes(p, &e[3], el - 3) {
+            setProtocol(c, &e[3], el - 3)
+            return TLS_OK
+        }
+    }
+    return TLS_ERR_PROTOCOL
+}
+
+/// A server: takes the first name of its own `list` that the client's extension body `e[0..el]` holds.
+export fn chooseProtocol(c: *TlsConn, list: *Vec<String>, e: *u8, el: usize) -> i32 {
+    if el < 4 || get16(e) != el - 2 { return TLS_ERR_PROTOCOL }
+    local at: usize = 2
+    while at < el {
+        if e[at] == 0 || at + 1 + e[at] as usize > el { return TLS_ERR_PROTOCOL }
+        at += 1 + e[at] as usize
+    }
+    if list.isEmpty() { return TLS_OK }
+    for p in *list {
+        at = 2
+        while at < el {
+            local n = e[at] as usize
+            if sameBytes(p, &e[at + 1], n) {
+                setProtocol(c, &e[at + 1], n)
+                return TLS_OK
+            }
+            at += 1 + n
+        }
+    }
+    return TLS_ERR_ALPN
 }

@@ -1,0 +1,59 @@
+// Client certificates and ALPN against another implementation (run.sh starts it, or connects with it, on 127.0.0.1:tlsPort): as a
+// client by default, as a server for one connection with `-D peerServer=1`; `-D tls12=1` for TLS 1.2 and `-D rsa=1` for the client
+// certificate with an RSA key.
+from "std" import String, println, fromC, Vec, IpAddr, ipv4
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsCredentials, TlsClientConfig, TlsServerConfig, RootStore, TLS_OK, TLS_1_2
+from "github.com/hasirciogluhq/xl-xls" import tlsLoadCredentialsPem, tlsConnectAddrsWith, tlsListen, tlsAcceptWith, tlsRead, tlsWrite, tlsClose
+from "github.com/hasirciogluhq/xl-xls" import tlsErrorText, tlsProtocol, tlsPeerCertificate
+from "tls/people" import authority, one, oneKey, ada, adaKey, alan, alanKey
+
+@entry fn main() -> i32 {
+    local roots = RootStore()
+    roots.addPem(authority)
+    local own: TlsCredentials = TlsCredentials { }
+    local c: TlsConn = TlsConn { }
+    local buf: [u8; 256] = [0; 256]
+#ifdef peerServer
+    tlsLoadCredentialsPem(&own, one.ptr, one.len, oneKey.ptr, oneKey.len)
+    local cfg = TlsServerConfig(&own)
+    cfg.clientRoots = &roots
+    cfg.protocols.push(String("postgresql"))
+    local listener = tlsListen(0x7F000001, tlsPort as u16)
+    println("ACCEPT")
+    local r = tlsAcceptWith(listener, &cfg, &c)
+#else
+#ifdef rsa
+    tlsLoadCredentialsPem(&own, alan.ptr, alan.len, alanKey.ptr, alanKey.len)
+#else
+    tlsLoadCredentialsPem(&own, ada.ptr, ada.len, adaKey.ptr, adaKey.len)
+#endif
+    local cfg = TlsClientConfig()
+    cfg.roots = &roots
+    cfg.credentials = &own
+    cfg.protocols.push(String("postgresql"))
+#ifdef tls12
+    cfg.maxVersion = TLS_1_2
+#endif
+    local addrs = Vec<IpAddr>()
+    addrs.push(ipv4(0x7F000001))
+    local r = tlsConnectAddrsWith(&c, &addrs, tlsPort as u16, "localhost", &cfg)
+    if r == TLS_OK { tlsWrite(&c, "GET / HTTP/1.0\r\n\r\n", 18) }
+#endif
+    if r != TLS_OK {
+        println("FAIL: {} (alert {}, trust {})", fromC(tlsErrorText(r)), c.alert, c.trust)
+        return 1
+    }
+    local protocol = tlsProtocol(&c)
+    local shown = tlsPeerCertificate(&c).length()
+    local n = tlsRead(&c, &buf[0], 256)
+#ifdef peerServer
+    tlsWrite(&c, "seen", 4)
+#endif
+    tlsClose(&c)
+    if n <= 0 || shown == 0 || !protocol.equals("postgresql") {
+        println("FAIL: read {}, certificate {}, protocol {}", n as i64, shown, protocol)
+        return 1
+    }
+    println("peer ok")
+    return 0
+}

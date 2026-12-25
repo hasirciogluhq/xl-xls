@@ -9,13 +9,15 @@
 // send/receive functions add the socket, or the `TlsTransport` of a layered connection.
 from "std/sys" import sysUnmap
 #if os != "none"
-from "std/sys" import sysClose
+from "std/sys" import sysClose, sysRead, sysShutdownWrite, sysSetRecvTimeout, sysClockNanos
 from "wire" import writeAll, readFull
 #endif
 from "std/crypto/cipher/chacha20poly1305" import aeadSeal, aeadOpen
 from "std/crypto/cipher/aesgcm" import aesGcmSeal, aesGcmOpen
 from "conn" import TlsConn, REC_BUF, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_AEAD, TLS_1_3, TLS_1_2
-from "conn" import suiteChacha
+from "conn" import suiteChacha, TLS_ERR_VERSION, TLS_ERR_UNSUPPORTED, TLS_ERR_CREDENTIALS, TLS_ERR_SIGNATURE, TLS_ERR_FINISHED
+from "conn" import TLS_ERR_RETRY, TLS_ERR_ALPN, TLS_ERR_CERT, TLS_ERR_ENTROPY, TLS_ERR_CLOCK, TLS_ERR_MEMORY
+from "x509/path" import TRUST_EXPIRED, TRUST_NO_ROOTS, TRUST_UNKNOWN_ISSUER, TRUST_PURPOSE, TRUST_EMPTY_CHAIN
 from "std/crypto/hash/digest" import DIGEST_SHA384
 from "keys" import nextSecret13, trafficKeys13
 from "wire" import emit, emit16, emitBytes, get16, get24, copyBytes
@@ -207,8 +209,65 @@ export fn sendAlert(c: *TlsConn, level: u8, desc: u8) {
     sendRecord(c, 21, &a[0], 2)
 }
 
-/// Closes `c` after a failed handshake and passes the code through.
-export fn fail(c: *TlsConn, code: i32) -> i32 {
+/// The alert that tells the peer why a certificate was refused (RFC 8446 section 6.2).
+fn certificateAlert(c: *TlsConn) -> u8 {
+    switch c.trust {
+        case TRUST_EXPIRED { return 45 }                         // certificate_expired
+        case TRUST_NO_ROOTS { return 48 }                        // unknown_ca
+        case TRUST_UNKNOWN_ISSUER { return 48 }
+        case TRUST_PURPOSE { return 43 }                         // unsupported_certificate
+        case TRUST_EMPTY_CHAIN { return c.version == TLS_1_3 ? 116 : 40 }     // certificate_required, new in TLS 1.3
+        default { return 42 }                                    // bad_certificate
+    }
+}
+
+/// The alert for a TLS_ERR_* code, 0 for none: the stream is gone, or the peer has sent an alert itself.
+fn alertFor(c: *TlsConn, code: i32) -> u8 {
+    switch code {
+        case TLS_ERR_VERSION { return 70 }                       // protocol_version
+        case TLS_ERR_UNSUPPORTED { return 40 }                   // handshake_failure
+        case TLS_ERR_CREDENTIALS { return 40 }
+        case TLS_ERR_PROTOCOL { return 50 }                      // decode_error
+        case TLS_ERR_AEAD { return 20 }                          // bad_record_mac
+        case TLS_ERR_SIGNATURE { return 51 }                     // decrypt_error
+        case TLS_ERR_FINISHED { return 51 }
+        case TLS_ERR_RETRY { return 47 }                         // illegal_parameter
+        case TLS_ERR_ALPN { return 120 }                         // no_application_protocol
+        case TLS_ERR_CERT { return certificateAlert(c) }
+        case TLS_ERR_ENTROPY { return 80 }                       // internal_error
+        case TLS_ERR_CLOCK { return 80 }
+        case TLS_ERR_MEMORY { return 80 }
+        default { return 0 }
+    }
+}
+
+#if os != "none"
+/// Waits until the peer has closed the socket, a second at most. An OS answers a close with unread input by a reset, which can throw
+/// away the alert before the peer has read it (RFC 9293 section 3.6, RFC 2525 section 2.17), and a refused peer is often still sending.
+fn lingerClose(fd: i32, buf: *u8) {
+    if sysShutdownWrite(fd) != 0 { return }
+    local end = sysClockNanos() + 1000000000
+    while true {
+        local left = (end - sysClockNanos()) / 1000000
+        if left <= 0 { return }
+        sysSetRecvTimeout(fd, left as i32)
+        if sysRead(fd, buf, REC_BUF) <= 0 { return }
+    }
+}
+#endif
+
+/// Closes `c` after a failed handshake, telling the peer why, and passes the code through. No close_notify follows a fatal alert.
+export fn fail(c: *TlsConn, code: i32) -> i32 { return fail(c, code, alertFor(c, code)) }
+
+/// `fail` with the alert to send, 0 for none.
+export fn fail(c: *TlsConn, code: i32, alert: u8) -> i32 {
+    if c.rec != nil && alert != 0 {
+        sendAlert(c, 2, alert)
+#if os != "none"
+        if c.fd >= 0 { lingerClose(c.fd, c.rec) }
+#endif
+    }
+    c.open = false
     tlsClose(c)
     return code
 }
@@ -330,6 +389,9 @@ export fn tlsClose(c: *TlsConn) {
 #endif
     c.fd = -1
     sysUnmap(c.rec as *void, REC_BUF * 2)
+    if c.peer != nil { sysUnmap(c.peer as *void, c.peerLen) }
+    c.peer = nil
+    c.peerLen = 0
     c.rec = nil
     c.out = nil
     c.plain = nil

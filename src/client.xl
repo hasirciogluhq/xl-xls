@@ -6,15 +6,17 @@
 // random (RFC 8446 section 4.1.3). A server that wants another group than x25519 says so in a HelloRetryRequest, and the
 // ClientHello is sent again with a share of that group (section 4.1.4).
 from "std/sys" import sysMap, sysUnmap, sysRandom
+from "config" import TlsClientConfig
 from "std/net/addr" import parseIp
 from "std/str/str" import fromC
 from "std/str/string" import String
 from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_VERSION, TLS_ERR_ENTROPY, TLS_ERR_MEMORY
-from "conn" import TLS_ERR_RETRY, TLS_ERR_UNSUPPORTED, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
+from "conn" import TLS_ERR_RETRY, TLS_ERR_ALPN, TLS_ERR_UNSUPPORTED, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
 from "conn" import TlsTransport, connReset, connOpenOver, setSuite, suites13, suites12, isSuite13, isSuite12
 from "keys" import trInit, trUpdate, trHash
 from "record" import fail
-from "handshake" import Hs, ClientHs, HS_BUF, GROUP_X25519, GROUP_P256, GROUP_P384, HRR_RANDOM, nextHs, sendHs, kexNew
+from "handshake" import Hs, ClientHs, HS_BUF, GROUP_X25519, GROUP_P256, GROUP_P384, HRR_RANDOM, nextHs, sendHs, kexNew, atBoundary
+from "handshake" import protocolsFit, offerProtocols, readProtocol
 from "sign" import offerSchemes
 from "client13" import client13
 from "client12" import client12
@@ -26,7 +28,9 @@ define MAX_COOKIE = 512
 /// The last 8 bytes of a TLS 1.3 server's random when it negotiates TLS 1.2: "DOWNGRD" 01 (RFC 8446 section 4.1.3).
 global DOWNGRADE_12: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
 
-fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, min: u16, max: u16, out: *u8) -> usize {
+fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, out: *u8) -> usize {
+    local min = ch.cfg.minVersion
+    local max = ch.cfg.maxVersion
     local n: usize = 0
     emit(out, &n, 1)
     emit24(out, &n, 0)                                        // patched at the end
@@ -68,6 +72,7 @@ fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, min: u16, max: u16, out: 
     n += sl
     patch16(out, at, sl + 2)
     patch16(out, at + 2, sl)
+    if !ch.cfg.protocols.isEmpty() { offerProtocols(out, &n, &ch.cfg.protocols) }
     if min <= TLS_1_2 {
         // ec_point_formats: uncompressed only (RFC 8422 section 5.1.2)
         emit16(out, &n, 11)
@@ -153,7 +158,9 @@ fn readRetry(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8, max: 
 }
 
 /// Parses the ServerHello `body[0..blen]`, chooses the version and the suite, and keeps what the rest needs in `ch`.
-fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8, min: u16, max: u16) -> i32 {
+fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8) -> i32 {
+    local min = ch.cfg.minVersion
+    local max = ch.cfg.maxVersion
     if blen < 2 + 32 + 1 { return TLS_ERR_PROTOCOL }
     copyBytes(&ch.serverRandom[0], &body[2], 32)
     local legacy = get16(&body[0])
@@ -191,6 +198,9 @@ fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8,
                 ch.ems = true
             } else if et == 0xff01 {
                 if el != 1 || body[at] != 0 { return TLS_ERR_PROTOCOL }
+            } else if et == 16 {
+                local r = readProtocol(c, &ch.cfg.protocols, &body[at], el)
+                if r != TLS_OK { return r }
             }
             at += el
         }
@@ -199,7 +209,7 @@ fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8,
     if version != 0 {
         // supported_versions present: TLS 1.3, the session id echoed (RFC 8446 section 4.1.3)
         if version != TLS_1_3 || max < TLS_1_3 { return TLS_ERR_VERSION }
-        if !echoed { return TLS_ERR_PROTOCOL }
+        if !echoed || c.protocolLen > 0 { return TLS_ERR_PROTOCOL }       // TLS 1.3 answers ALPN in EncryptedExtensions
         if !isSuite13(cs) { return TLS_ERR_UNSUPPORTED }
         if ch.shareLen == 0 || (ch.retried && cs != c.suite as usize) { return TLS_ERR_PROTOCOL }
         setSuite(c, TLS_1_3, cs)
@@ -214,14 +224,13 @@ fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8,
     return TLS_OK
 }
 
-fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize, min: u16, max: u16) -> i32 {
+fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize) -> i32 {
+    local max = ch.cfg.maxVersion
     local sid: [u8; 32] = [0; 32]
     if !sysRandom(&ch.random[0], 32) || !sysRandom(&sid[0], 32) { return TLS_ERR_ENTROPY }
     if max >= TLS_1_3 && !kexNew(&ch.x, GROUP_X25519) { return TLS_ERR_ENTROPY }
-    local hello: [u8; 1536] = [0; 1536]
-    local hn = buildHello(ch, hostLen, &sid[0], min, max, &hello[0])
     trInit(&h.th)
-    if !sendHs(c, h, &hello[0], hn) { return TLS_ERR_IO }
+    if !sendHs(c, h, h.out, buildHello(ch, hostLen, &sid[0], h.out)) { return TLS_ERR_IO }
     local err: i32 = TLS_OK
     local m = nextHs(c, h, &err)
     if m == nil { return err }
@@ -238,17 +247,17 @@ fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize, min: u16,
         trInit(&h.th)
         trUpdate(&h.th, &first[0], 4 + hl)
         trUpdate(&h.th, m, h.msgLen)
-        hn = buildHello(ch, hostLen, &sid[0], min, max, &hello[0])
-        if !sendHs(c, h, &hello[0], hn) { return TLS_ERR_IO }
+        if !sendHs(c, h, h.out, buildHello(ch, hostLen, &sid[0], h.out)) { return TLS_ERR_IO }
         m = nextHs(c, h, &err)
         if m == nil { return err }
         if m[0] != 2 || (h.msgLen >= 38 && ctEq(&m[6], &HRR_RANDOM[0], 32)) { return TLS_ERR_PROTOCOL }
     }
-    local r = readServerHello(c, ch, &m[4], h.msgLen - 4, &sid[0], min, max)
+    local r = readServerHello(c, ch, &m[4], h.msgLen - 4, &sid[0])
     if r != TLS_OK { return r }
     h.th.alg = c.hashAlg
     trUpdate(&h.th, m, h.msgLen)
-    return c.version == TLS_1_3 ? client13(c, h, ch) : client12(c, h, ch)
+    if c.version != TLS_1_3 { return client12(c, h, ch) }
+    return atBoundary(h) ? client13(c, h, ch) : TLS_ERR_PROTOCOL
 }
 
 /// Runs the client handshake over the open stream `over`, for a protocol that switches to TLS on a connection it already uses
@@ -256,26 +265,44 @@ fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize, min: u16,
 /// `tlsConnectAddrs`, and so are `tlsRead`, `tlsWrite` and `tlsClose` afterwards, except that `tlsClose` leaves `over` open.
 /// @contract one caller at a time: `tlsRead` may have to send (a KeyUpdate, an alert), so it does not overlap a `tlsWrite` that waits.
 export fn tlsClientOver(c: *TlsConn, over: TlsTransport, host: *u8, min: u16, max: u16) -> i32 {
+    local cfg = TlsClientConfig()
+    cfg.minVersion = min
+    cfg.maxVersion = max
+    return tlsClientOverWith(c, over, host, &cfg)
+}
+
+/// `tlsClientOver` with a configuration.
+export fn tlsClientOverWith(c: *TlsConn, over: TlsTransport, host: *u8, cfg: *TlsClientConfig) -> i32 {
     connReset(c)
-    if min < TLS_1_2 || max > TLS_1_3 || min > max { return TLS_ERR_VERSION }
-    local r = connOpenOver(c, over)
-    return r != TLS_OK ? r : clientStart(c, host, min, max)
+    local r = clientCheck(cfg)
+    if r != TLS_OK { return r }
+    r = connOpenOver(c, over)
+    return r != TLS_OK ? r : clientStart(c, host, cfg)
+}
+
+/// Whether a connection can be made with `cfg`: TLS_OK, TLS_ERR_VERSION or TLS_ERR_ALPN.
+export fn clientCheck(cfg: *TlsClientConfig) -> i32 {
+    if cfg.minVersion < TLS_1_2 || cfg.maxVersion > TLS_1_3 || cfg.minVersion > cfg.maxVersion { return TLS_ERR_VERSION }
+    return protocolsFit(&cfg.protocols) ? TLS_OK : TLS_ERR_ALPN
 }
 
 /// The handshake on the opened `c`, which is closed when it fails.
-export fn clientStart(c: *TlsConn, host: *u8, min: u16, max: u16) -> i32 {
+export fn clientStart(c: *TlsConn, host: *u8, cfg: *TlsClientConfig) -> i32 {
     local hostLen: usize = 0
     while host[hostLen] != 0 { hostLen++ }
-    if hostLen == 0 || hostLen > 253 { return fail(c, TLS_ERR_PROTOCOL) }
+    if hostLen == 0 || hostLen > 253 { return fail(c, TLS_ERR_PROTOCOL, 0) }
     local hs: Hs = Hs { }
-    hs.buf = sysMap(HS_BUF) as *u8
-    if hs.buf == nil { return fail(c, TLS_ERR_MEMORY) }
+    hs.buf = sysMap(HS_BUF * 2) as *u8
+    if hs.buf == nil { return fail(c, TLS_ERR_MEMORY, 0) }
+    hs.out = &hs.buf[HS_BUF]
     hs.len = 0
     hs.pos = 0
     hs.ccsOk = false
     local ch: ClientHs = ClientHs { }
+    ch.cfg = cfg
     ch.host = host
-    local r = clientHandshake(c, &hs, &ch, hostLen, min, max)
-    sysUnmap(hs.buf as *void, HS_BUF)
+    local r = clientHandshake(c, &hs, &ch, hostLen)
+    sysUnmap(hs.buf as *void, HS_BUF * 2)
+    if r == TLS_ERR_DOWNGRADE { return fail(c, r, 47) }            // illegal_parameter (RFC 8446 section 4.1.3)
     return r != TLS_OK ? fail(c, r) : TLS_OK
 }
