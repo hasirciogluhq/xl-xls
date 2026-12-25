@@ -133,7 +133,11 @@ Never: SSL 3, TLS 1.0 and 1.1, RSA key transport, CBC suites, RC4, renegotiation
 
 ```bash
 test/run.sh "$(command -v xlc)" <stdlib dir>
+test/bogo/run.sh "$(command -v xlc)" <stdlib dir>       # needs git and go
 ```
+
+The second one runs [BoGo](https://github.com/google/boringssl/blob/main/ssl/test/PORTING.md), the protocol tests of BoringSSL: a peer
+that breaks the rules on purpose. [test/bogo/config.json](test/bogo/config.json) lists the tests that do not pass, with the reason.
 
 ## License
 

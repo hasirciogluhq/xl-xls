@@ -25,3 +25,6 @@ TLS 1.2 and 1.3 and X.509 validation for xlang, in user space and in a kernel. T
 
 `test/run.sh <xlc> <stdlib dir>` (absolute paths) is what CI runs. Windows from Linux: build with
 `--target x86_64-pc-windows-msvc`, run with Wine.
+
+`test/bogo/run.sh <xlc> <stdlib dir>` runs the protocol tests of BoringSSL, in CI too. `test/bogo/config.json` holds the known failures;
+a fix takes its line out, and a new line needs a reason (the kinds are in the header of the script).

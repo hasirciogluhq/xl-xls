@@ -1,7 +1,8 @@
 name: ci
 
-# Runs test/run.sh on every host xlang ships for. The compiler and the stdlib come from their GitHub releases (the newest stable,
-# else the newest pre-release) through the xlang toolchain action, cached by the pair of tags.
+# Runs test/run.sh on every host xlang ships for, and test/bogo/run.sh (the protocol tests of BoringSSL) on one. The compiler and the
+# stdlib come from their GitHub releases (the newest stable, else the newest pre-release) through the xlang toolchain action, cached by
+# the pair of tags.
 
 on:
   push:
@@ -51,3 +52,20 @@ jobs:
             xlc test/e2e/over.xl --target "$arch-apple-darwin" -M "std=$STD" --import std -DfeatureDefaultAllocator=true \
               -M github.com/hasirciogluhq/xl-xls=src -o "$RUNNER_TEMP/over-$arch"
           done
+
+  bogo:
+    name: bogo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - id: toolchain
+        uses: hasirciogluhq/xlang/.github/actions/toolchain@main
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: test/bogo/run.sh
+        env:
+          STD: ${{ steps.toolchain.outputs.std }}
+        run: test/bogo/run.sh "$(command -v xlc)" "$STD"
