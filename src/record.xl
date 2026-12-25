@@ -17,12 +17,19 @@ from "std/crypto/cipher/aesgcm" import aesGcmSeal, aesGcmOpen
 from "conn" import TlsConn, REC_BUF, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_AEAD, TLS_1_3, TLS_1_2
 from "conn" import suiteChacha, TLS_ERR_VERSION, TLS_ERR_UNSUPPORTED, TLS_ERR_CREDENTIALS, TLS_ERR_SIGNATURE, TLS_ERR_FINISHED
 from "conn" import TLS_ERR_RETRY, TLS_ERR_ALPN, TLS_ERR_CERT, TLS_ERR_ENTROPY, TLS_ERR_CLOCK, TLS_ERR_MEMORY
+from "conn" import refuse, ALERT_UNEXPECTED_MESSAGE, ALERT_RECORD_OVERFLOW, ALERT_ILLEGAL_PARAMETER, ALERT_NO_RENEGOTIATION
 from "x509/path" import TRUST_EXPIRED, TRUST_NO_ROOTS, TRUST_UNKNOWN_ISSUER, TRUST_PURPOSE, TRUST_EMPTY_CHAIN
 from "std/crypto/hash/digest" import DIGEST_SHA384
 from "keys" import nextSecret13, trafficKeys13
-from "wire" import emit, emit16, emitBytes, get16, get24, copyBytes
+from "wire" import emit, emit16, emitBytes, get16, get24, copyBytes, extensionsSound
 
 define MAX_FRAGMENT = 16384
+
+// What a peer may send in a row without any content. Each costs us work and gives nothing, so an endless run is an attack; the numbers are
+// those of BoringSSL.
+define MAX_EMPTIES = 32
+define MAX_WARNINGS = 4
+define MAX_UPDATES = 32
 
 /// The 12-byte nonce `iv` XOR the big-endian 64-bit `seq`, right-aligned.
 fn xorNonce(iv: *u8, seq: u64, out: *u8) {
@@ -109,6 +116,8 @@ export fn openRecord(c: *TlsConn, r: *u8, l: usize, typ: *u8, len: *usize) -> i3
                     : aesGcmOpen(&c.rKey[0], c.keyLen, &nonce[0], &aad[0], 5, &r[5], n, &r[5 + n], &r[5])
         if !ok { return TLS_ERR_AEAD }
         c.rSeq++
+        // content, type and padding together (RFC 8446 section 5.4)
+        if n > MAX_FRAGMENT + 1 { return refuse(c, ALERT_RECORD_OVERFLOW) }
         // strip the zero padding; the last non-zero byte is the real content type
         while n > 0 && r[5 + n - 1] == 0 { n-- }
         if n == 0 { return TLS_ERR_PROTOCOL }
@@ -131,6 +140,7 @@ export fn openRecord(c: *TlsConn, r: *u8, l: usize, typ: *u8, len: *usize) -> i3
                 : aesGcmOpen(&c.rKey[0], c.keyLen, &nonce[0], &aad[0], 13, &r[5], n, &r[5 + n], &r[5])
     if !ok { return TLS_ERR_AEAD }
     c.rSeq++
+    if n > MAX_FRAGMENT { return refuse(c, ALERT_RECORD_OVERFLOW) }     // RFC 5246 section 6.2.1
     *typ = r[0]
     *len = n
     return TLS_OK
@@ -174,16 +184,58 @@ export fn sendRecord(c: *TlsConn, typ: u8, data: *u8, n: usize) -> bool {
 /// plaintext length at `c.rec + 5`. Returns 0 or a TLS_ERR.
 export fn recvRecord(c: *TlsConn, typ: *u8, len: *usize) -> i32 {
     local r = c.rec
-    if !fetch(c, r, 5) { return TLS_ERR_IO }
-    local l = get16(&r[3])
-    if l > MAX_FRAGMENT + 256 { return TLS_ERR_PROTOCOL }
-    if !fetch(c, &r[5], l) { return TLS_ERR_IO }
-    *typ = r[0]
-    *len = l
-    if !c.rEnc { return TLS_OK }
-    if c.version == TLS_1_3 && r[0] == 20 { return TLS_OK }     // the 1.3 compatibility CCS is never protected
-    return openRecord(c, r, l, typ, len)
+    while true {
+        if !fetch(c, r, 5) { return TLS_ERR_IO }
+        local l = get16(&r[3])
+        if l > MAX_FRAGMENT + (c.rEnc ? 256 : 0) { return refuse(c, ALERT_RECORD_OVERFLOW) }
+        if !fetch(c, &r[5], l) { return TLS_ERR_IO }
+        *typ = r[0]
+        *len = l
+        // the 1.3 compatibility CCS is never protected, and has no content that counts
+        local ccs = r[0] == 20 && c.version != TLS_1_2
+        // Early data was not accepted: what does not open with the handshake keys, or comes before a second ClientHello, is passed over
+        // (RFC 8446 section 4.2.10).
+        local early = c.skipEarly > 0 && r[0] == 23
+        if c.rEnc && !ccs {
+            local e = openRecord(c, r, l, typ, len)
+            if e != TLS_OK && !early { return e }
+            if e == TLS_OK {
+                c.skipEarly = 0
+                early = false
+            }
+        }
+        if early {
+            if l > c.skipEarly { return TLS_ERR_AEAD }
+            c.skipEarly -= l
+            c.refusal = 0
+        }
+        if *len == 0 || ccs {
+            c.empties++
+            if c.empties > MAX_EMPTIES { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
+        }
+        if !early { return TLS_OK }
+    }
+    return TLS_OK
 }
+
+/// Resets the limits on what comes without content: some has come.
+export fn contentCame(c: *TlsConn) {
+    c.empties = 0
+    c.warnings = 0
+    c.updates = 0
+}
+
+/// Whether the alert in `c.rec` is a warning to pass over; false when it ends the connection. TLS 1.2 warnings inform (RFC 5246 section
+/// 7.2.2). In TLS 1.3 every alert but close_notify and user_canceled is an error (RFC 8446 section 6); a close_notify is the caller's.
+export fn passWarning(c: *TlsConn) -> bool {
+    local desc = c.rec[6]
+    if desc == 0 || c.rec[5] != 1 || (c.version == TLS_1_3 && desc != 90) { return false }
+    c.warnings++
+    return true
+}
+
+/// Whether the peer has sent more warnings than anyone needs.
+export fn tooManyWarnings(c: *TlsConn) -> bool { return c.warnings > MAX_WARNINGS }
 
 /// Switches the read (`write` false) or write direction of a TLS 1.3 connection to the traffic secret `secret`.
 export fn install13(c: *TlsConn, secret: *u8, write: bool) {
@@ -227,7 +279,7 @@ fn alertFor(c: *TlsConn, code: i32) -> u8 {
         case TLS_ERR_VERSION { return 70 }                       // protocol_version
         case TLS_ERR_UNSUPPORTED { return 40 }                   // handshake_failure
         case TLS_ERR_CREDENTIALS { return 40 }
-        case TLS_ERR_PROTOCOL { return 50 }                      // decode_error
+        case TLS_ERR_PROTOCOL { return c.refusal != 0 ? c.refusal : 50 }     // decode_error
         case TLS_ERR_AEAD { return 20 }                          // bad_record_mac
         case TLS_ERR_SIGNATURE { return 51 }                     // decrypt_error
         case TLS_ERR_FINISHED { return 51 }
@@ -277,6 +329,13 @@ export fn fail(c: *TlsConn, code: i32, alert: u8) -> i32 {
 /// Sends all `n` bytes; false on failure.
 export fn tlsWrite(c: *TlsConn, data: *u8, n: usize) -> bool {
     if !c.open { return false }
+    if c.updateDue && n > 0 {
+        // one answer for all requests since our last data (RFC 8446 section 4.6.3)
+        local ku: [u8; 5] = [24, 0, 0, 1, 0]
+        if !sendRecord(c, 22, &ku[0], 5) { return false }
+        rekeyWrite(c)
+        c.updateDue = false
+    }
     local at: usize = 0
     while at < n {
         local take = n - at < MAX_FRAGMENT ? n - at : MAX_FRAGMENT
@@ -298,31 +357,57 @@ fn rekeyWrite(c: *TlsConn) {
     c.wSeq = 0
 }
 
-/// Post-handshake messages of a handshake record: TLS 1.3 KeyUpdate is honored, NewSessionTicket and the rest are
-/// ignored (RFC 8446 section 4.6). TLS 1.2 renegotiation (HelloRequest, a new ClientHello) is refused with a
-/// no_renegotiation warning (RFC 5746 section 4.2 / 4.4) and the connection goes on.
-fn postHandshake(c: *TlsConn, rl: usize) -> i32 {
-    if c.version == TLS_1_2 {
-        sendAlert(c, 1, 100)
-        return TLS_OK
+/// Whether the NewSessionTicket body `b[0..n]` is well formed (RFC 8446 section 4.6.1): lifetime, age_add, nonce<0..255>,
+/// ticket<1..2^16-1>, extensions. Tickets are not used, but a peer that sends broken ones is refused.
+export fn ticketSound(b: *u8, n: usize) -> bool {
+    if n < 9 { return false }
+    local at = 9 + b[8] as usize
+    if at + 2 > n || get16(&b[at]) == 0 { return false }
+    at += 2 + get16(&b[at])
+    if at + 2 > n || at + 2 + get16(&b[at]) != n { return false }
+    at += 2
+    if !extensionsSound(&b[at], n - at) { return false }
+    while at < n {
+        local et = get16(&b[at])
+        local el = get16(&b[at + 2])
+        at += 4
+        if et == 42 && el != 4 { return false }                  // early_data: max_early_data_size
+        // tls_flags: a one-byte length, then flags without a zero byte at the end (draft-ietf-tls-tlsflags section 2)
+        if et == 62 && (el < 2 || b[at] as usize != el - 1 || b[at + el - 1] == 0) { return false }
+        at += el
     }
+    return true
+}
+
+/// Post-handshake messages of a handshake record: TLS 1.3 KeyUpdate is honored and the NewSessionTicket of a server ignored; nothing
+/// else may come (RFC 8446 section 4.6). TLS 1.2 renegotiation (HelloRequest, a new ClientHello) is refused with no_renegotiation
+/// (RFC 5746 sections 4.2 and 4.4), which ends the connection.
+fn postHandshake(c: *TlsConn, rl: usize) -> i32 {
+    if rl == 0 { return TLS_OK }
+    if c.version == TLS_1_2 { return refuse(c, ALERT_NO_RENEGOTIATION) }
     local p: usize = 0
+    if rl < 4 { return TLS_ERR_PROTOCOL }
     while p + 4 <= rl {
         local mt = c.rec[5 + p]
         local ml = get24(&c.rec[5 + p + 1])
         if p + 4 + ml > rl { return TLS_ERR_PROTOCOL }
-        if mt == 24 && ml == 1 {
-            local requested = c.rec[5 + p + 4] == 1
+        if mt == 24 {
+            if ml != 1 { return TLS_ERR_PROTOCOL }
+            if c.rec[5 + p + 4] > 1 { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
+            // the keys change here, so the record must end here (section 5.1)
+            if p + 5 != rl { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
+            c.updates++
+            if c.updates > MAX_UPDATES { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
+            if c.rec[5 + p + 4] == 1 { c.updateDue = true }
             rekeyRead(c)
-            if requested {
-                local ku: [u8; 5] = [24, 0, 0, 1, 0]
-                sendRecord(c, 22, &ku[0], 5)
-                rekeyWrite(c)
-            }
+        } else if mt == 4 && !c.server {
+            if !ticketSound(&c.rec[5 + p + 4], ml) { return TLS_ERR_PROTOCOL }
+        } else {
+            return refuse(c, ALERT_UNEXPECTED_MESSAGE)
         }
         p += 4 + ml
     }
-    return TLS_OK
+    return p == rl ? TLS_OK : TLS_ERR_PROTOCOL
 }
 
 /// Reads the next application-data record into `c.plain`; handles alerts and post-handshake messages. Returns 1 for
@@ -339,7 +424,10 @@ fn nextData(c: *TlsConn) -> i32 {
         if typ == 23 {
             c.plain = &c.rec[5]
             c.plainLen = rl
-            if rl > 0 { return 1 }
+            if rl > 0 {
+                contentCame(c)
+                return 1
+            }
         } else if typ == 21 {
             if rl < 2 { return TLS_ERR_PROTOCOL }
             if c.rec[6] == 0 {
@@ -347,29 +435,37 @@ fn nextData(c: *TlsConn) -> i32 {
                 c.closedByPeer = true
                 return 0
             }
-            // TLS 1.2 warning alerts are informational; TLS 1.3 has none but close_notify (RFC 8446 section 6)
-            if c.version != TLS_1_2 || c.rec[5] != 1 {
+            if !passWarning(c) {
                 c.eof = true
                 c.alert = c.rec[6]
                 return TLS_ERR_ALERT
             }
+            if tooManyWarnings(c) { return refuse(c, ALERT_UNEXPECTED_MESSAGE) }
         } else if typ == 22 {
             local r = postHandshake(c, rl)
             if r != TLS_OK { return r }
-        } else if typ != 20 {
-            return TLS_ERR_PROTOCOL
+        } else {
+            // a ChangeCipherSpec has no place after the handshake either (RFC 8446 section 5)
+            return refuse(c, ALERT_UNEXPECTED_MESSAGE)
         }
     }
     return 0
 }
 
 /// Reads up to `n` bytes of application data. Returns the count, 0 at end of stream (`c.closedByPeer` tells a clean
-/// close_notify from a bare TCP close), or a negative TLS_ERR.
+/// close_notify from a bare TCP close), or a negative TLS_ERR. After an error the connection is of no more use: the peer has been told
+/// with an alert, and only `tlsClose` is left to call.
 export fn tlsRead(c: *TlsConn, buf: *u8, n: usize) -> isize {
     if !c.open || n == 0 { return 0 }
     if c.plainLen == 0 {
         if c.eof { return 0 }
         local r = nextData(c)
+        if r < 0 {
+            local alert = alertFor(c, r)
+            if alert != 0 { sendAlert(c, 2, alert) }
+            c.eof = true
+            c.open = false                                       // no data and no close_notify after a fatal alert (RFC 8446 section 6.2)
+        }
         if r <= 0 { return r as isize }
     }
     local take = c.plainLen > n ? n : c.plainLen

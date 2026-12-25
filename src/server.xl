@@ -12,15 +12,19 @@ from "truststore" import coversHost
 from "x509/cert" import Cert, parse, KEY_RSA, KEY_EC_P384
 from "conn" import TlsConn, TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_VERSION, TLS_ERR_MEMORY
 from "conn" import TLS_ERR_UNSUPPORTED, TLS_ERR_CREDENTIALS, TLS_ERR_ALPN, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
+from "conn" import refuse, ALERT_ILLEGAL_PARAMETER
 from "conn" import TlsTransport, connReset, connOpenOver, setSuite, isSuite13, isSuite12, suiteEcdsa
 from "credentials" import TlsCredentials
 from "keys" import trInit, trUpdate
 from "record" import fail
-from "handshake" import Hs, ServerHs, HS_BUF, GROUP_P256, GROUP_P384, nextHs, groupKnown, groupKnown13, SHARE_MAX, atBoundary, protocolsFit, chooseProtocol
+from "handshake" import Hs, ServerHs, HS_BUF, GROUP_P256, GROUP_P384, nextHs, groupKnown, groupKnown13, SHARE_MAX, boundary, protocolsFit, chooseProtocol
 from "sign" import pickScheme
 from "server13" import server13, retry13
 from "server12" import server12
-from "wire" import get16, get24, copyBytes, ctEq
+from "wire" import get16, get24, copyBytes, ctEq, extensionsSound, Seen, firstTime
+
+/// How much early data is passed over at most: a record of the largest size, as in BoringSSL.
+define MAX_SKIPPED = 16384
 
 /// The first group of a supported_groups list that the server has for the version, or 0.
 fn firstKnown(groups: *u8, len: usize, v13: bool) -> usize {
@@ -110,6 +114,42 @@ fn readServerName(c: *TlsConn, e: *u8, el: usize) -> bool {
     return true
 }
 
+/// Whether the extension body `e[0..el]` is a list of 16-bit codes with its two-byte length, not empty (signature_algorithms and
+/// supported_groups, RFC 8446 sections 4.2.3 and 4.2.7).
+fn codesSound(e: *u8, el: usize) -> bool { return el >= 4 && el % 2 == 0 && 2 + get16(e) == el }
+
+/// Whether `e[0..el]` is a certificate_authorities body: names<3..2^16-1> of 1 to 2^16-1 bytes each (RFC 8446 section 4.2.4).
+fn authoritiesSound(e: *u8, el: usize) -> bool {
+    if el < 5 || 2 + get16(e) != el { return false }
+    local at: usize = 2
+    while at + 2 <= el {
+        if get16(&e[at]) == 0 { return false }
+        at += 2 + get16(&e[at])
+    }
+    return at == el
+}
+
+/// Keeps the first key share of a known group, which is the one the client prefers. The body `e[0..el]` is client_shares<0..2^16-1> of
+/// (group, key_exchange<1..2^16-1>), one for a group at most (RFC 8446 section 4.2.8).
+fn readShares(c: *TlsConn, s: *ServerHs, e: *u8, el: usize) -> i32 {
+    if el < 2 || 2 + get16(e) != el { return TLS_ERR_PROTOCOL }
+    local seen: Seen = Seen { bits: [0; 8192] }
+    local at: usize = 2
+    while at + 4 <= el {
+        local group = get16(&e[at])
+        local kl = get16(&e[at + 2])
+        if kl == 0 || at + 4 + kl > el { return TLS_ERR_PROTOCOL }
+        if !firstTime(&seen, group) { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
+        if s.shareLen == 0 && groupKnown13(group) && kl <= SHARE_MAX {
+            s.group = group
+            s.shareLen = kl
+            copyBytes(&s.share[0], &e[at + 4], kl)
+        }
+        at += 4 + kl
+    }
+    return at == el ? TLS_OK : TLS_ERR_PROTOCOL
+}
+
 /// Parses the ClientHello `body[0..blen]` and chooses version, suite, group and signature scheme.
 fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, blen: usize) -> i32 {
     if blen < 2 + 32 + 1 { return TLS_ERR_PROTOCOL }
@@ -124,8 +164,14 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
     if csLen < 2 || (csLen % 2) != 0 || at + csLen + 1 > blen { return TLS_ERR_PROTOCOL }
     local suites = &body[at]
     at += csLen
-    at += 1 + (body[at] as usize)                            // compression methods
+    local methods = &body[at + 1]
+    local methodCount = body[at] as usize
+    at += 1 + methodCount
     if at > blen { return TLS_ERR_PROTOCOL }
+    // No compression must be among the methods (RFC 5246 section 7.4.1.2).
+    local uncompressing = false
+    for i in 0..methodCount { if methods[i] == 0 { uncompressing = true } }
+    if !uncompressing { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
 
     local svSeen = false
     local offers13 = false
@@ -139,6 +185,7 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
     c.serverNameLen = 0
     c.protocolLen = 0
     s.shareLen = 0
+    s.early = false
     s.ems = false
     s.reneg = false
     s.pointFormats = false
@@ -146,16 +193,15 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
         if at + 2 > blen { return TLS_ERR_PROTOCOL }
         local extEnd = at + 2 + get16(&body[at])
         at += 2
-        if extEnd > blen { return TLS_ERR_PROTOCOL }
-        while at + 4 <= extEnd {
+        if extEnd != blen || !extensionsSound(&body[at], blen - at) { return TLS_ERR_PROTOCOL }
+        while at < extEnd {
             local et = get16(&body[at])
             local el = get16(&body[at + 2])
             at += 4
-            if at + el > extEnd { return TLS_ERR_PROTOCOL }
             local e = &body[at]
             if et == 43 {
                 // supported_versions: a one-byte length, then versions
-                if el < 1 || 1 + (e[0] as usize) > el { return TLS_ERR_PROTOCOL }
+                if el < 3 || el % 2 == 0 || 1 + (e[0] as usize) != el { return TLS_ERR_PROTOCOL }
                 svSeen = true
                 local j: usize = 1
                 while j + 1 <= e[0] as usize {
@@ -165,24 +211,14 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
                     j += 2
                 }
             } else if et == 51 {
-                // key_share: client_shares<0..2^16-1> of (group, key_exchange<1..2^16-1>)
-                if el < 2 || 2 + get16(&e[0]) > el { return TLS_ERR_PROTOCOL }
-                local q: usize = 2
-                local end = 2 + get16(&e[0])
-                while q + 4 <= end {
-                    local kl = get16(&e[q + 2])
-                    if q + 4 + kl > end { return TLS_ERR_PROTOCOL }
-                    // the first share of a known group is the client's preferred one
-                    if s.shareLen == 0 && groupKnown13(get16(&e[q])) && kl > 0 && kl <= SHARE_MAX {
-                        s.group = get16(&e[q])
-                        s.shareLen = kl
-                        copyBytes(&s.share[0], &e[q + 4], kl)
-                    }
-                    q += 4 + kl
-                }
+                local r = readShares(c, s, e, el)
+                if r != TLS_OK { return r }
+            } else if et == 42 {
+                s.early = true                                   // early_data (section 4.2.10)
+            } else if et == 47 {
+                if !authoritiesSound(e, el) { return TLS_ERR_PROTOCOL }      // checked, not used
             } else if et == 13 || et == 10 {
-                // signature_algorithms / supported_groups: a two-byte length, then 16-bit codes
-                if el < 2 || 2 + get16(&e[0]) > el { return TLS_ERR_PROTOCOL }
+                if !codesSound(e, el) { return TLS_ERR_PROTOCOL }
                 if et == 13 {
                     sa = &e[2]
                     saLen = get16(&e[0])
@@ -192,10 +228,11 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
                 }
             } else if et == 11 {
                 // ec_point_formats: a one-byte length, then formats (0 = uncompressed)
-                if el < 1 || 1 + (e[0] as usize) > el { return TLS_ERR_PROTOCOL }
+                if el < 2 || 1 + (e[0] as usize) != el { return TLS_ERR_PROTOCOL }
                 s.pointFormats = true
                 for j in 0..e[0] as usize { if e[1 + j] == 0 { uncompressed = true } }
             } else if et == 23 {
+                if el != 0 { return TLS_ERR_PROTOCOL }
                 s.ems = true
             } else if et == 0xff01 {
                 if el != 1 || e[0] != 0 { return TLS_ERR_PROTOCOL }    // the initial handshake
@@ -219,6 +256,7 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
 
     local w: Wants = Wants { v13: false, suites: suites, suitesLen: csLen, schemes: sa, schemesLen: saLen, groups: groups, groupsLen: gLen }
     if svSeen && offers13 && cfg.maxVersion >= TLS_1_3 {
+        if methodCount != 1 { return refuse(c, ALERT_ILLEGAL_PARAMETER) }      // exactly the null method (RFC 8446 section 4.1.2)
         local pick: usize = 0
         i = 0
         while i < csLen && pick == 0 {
@@ -246,15 +284,18 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
 
 fn serverHandshake(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig) -> i32 {
     local err: i32 = TLS_OK
+    c.server = true
     local m = nextHs(c, h, &err)
     if m == nil { return err }
     if m[0] != 1 { return TLS_ERR_PROTOCOL }
     local s: ServerHs = ServerHs { }
     local r = readClientHello(c, cfg, &s, &m[4], h.msgLen - 4)
+    if r == TLS_OK { r = boundary(c, h) }
     if r != TLS_OK { return r }
     trInit(&h.th)
     h.th.alg = c.hashAlg
     trUpdate(&h.th, m, h.msgLen)
+    if c.version == TLS_1_3 && s.early { c.skipEarly = MAX_SKIPPED }
     if c.version == TLS_1_3 && s.shareLen == 0 {
         r = retry13(c, h, &s)
         if r != TLS_OK { return r }
@@ -265,17 +306,20 @@ fn serverHandshake(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig) -> i32 {
         local again: ServerHs = ServerHs { }
         local suite = c.suite
         r = readClientHello(c, cfg, &again, &m[4], h.msgLen - 4)
+        if r == TLS_OK { r = boundary(c, h) }
         if r != TLS_OK { return r }
+        // Early data ends with the first ClientHello (section 4.2.10).
+        c.skipEarly = 0
+        if again.early { return refuse(c, ALERT_ILLEGAL_PARAMETER) }
         if c.version != TLS_1_3 || c.suite != suite || again.shareLen == 0 || again.group != s.group || again.credentials != s.credentials ||
            !ctEq(&again.random[0], &s.random[0], 32) {
             return TLS_ERR_PROTOCOL
         }
         trUpdate(&h.th, m, h.msgLen)
         again.retried = true
-        return atBoundary(h) ? server13(c, h, cfg, &again) : TLS_ERR_PROTOCOL
+        return server13(c, h, cfg, &again)
     }
-    if c.version != TLS_1_3 { return server12(c, h, cfg, &s) }
-    return atBoundary(h) ? server13(c, h, cfg, &s) : TLS_ERR_PROTOCOL
+    return c.version == TLS_1_3 ? server13(c, h, cfg, &s) : server12(c, h, cfg, &s)
 }
 
 /// `tlsHandshake` over the open stream `over` instead of a socket. `tlsClose` leaves `over` open. The credentials are only read,

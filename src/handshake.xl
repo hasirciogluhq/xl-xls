@@ -9,10 +9,11 @@ from "std/crypto/sig/ecdsa" import ecdsaKeypair, ecdhShared, ECDSA_P256, ECDSA_P
 from "std/str/string" import String
 from "std/collections/vec" import Vec
 from "conn" import TlsConn, TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_ENTROPY, TLS_ERR_ALERT, TLS_ERR_ALPN, TLS_1_2
+from "conn" import refuse, ALERT_UNEXPECTED_MESSAGE
 from "config" import TlsClientConfig
 from "credentials" import TlsCredentials
 from "keys" import Transcript, trUpdate
-from "record" import sendRecord, recvRecord
+from "record" import sendRecord, recvRecord, contentCame, passWarning, tooManyWarnings
 from "wire" import emit, emit16, emitBytes, get16, get24, copyBytes
 
 export define HS_BUF = 65536
@@ -58,6 +59,7 @@ export struct ClientHs {
     shareLen: usize
     group: usize             // and its group
     ems: bool                // TLS 1.2: the server agreed to the extended master secret (RFC 7627)
+    named: bool              // server_name was sent
 }
 
 /// What the server took from the ClientHello and chose.
@@ -71,6 +73,7 @@ export struct ServerHs {
     group: usize             // the (EC)DHE group
     credentials: *TlsCredentials
     scheme: usize            // the signature scheme
+    early: bool              // TLS 1.3: the client sends early data
     ems: bool                // TLS 1.2: the client offered extended_master_secret
     reneg: bool              // TLS 1.2: the client signaled secure renegotiation (RFC 5746)
     pointFormats: bool       // TLS 1.2: the client sent ec_point_formats
@@ -103,6 +106,12 @@ export fn nextHs(c: *TlsConn, h: *Hs, err: *i32) -> *u8 {
             return nil
         }
         if typ == 21 {
+            // a server may warn, of an unknown name for example, and go on (RFC 6066 section 3)
+            if rl == 2 && passWarning(c) {
+                if !tooManyWarnings(c) { continue }
+                *err = refuse(c, ALERT_UNEXPECTED_MESSAGE)
+                return nil
+            }
             if rl >= 2 { c.alert = c.rec[6] }
             *err = TLS_ERR_ALERT
             return nil
@@ -114,6 +123,7 @@ export fn nextHs(c: *TlsConn, h: *Hs, err: *i32) -> *u8 {
             }
             copyBytes(&h.buf[h.len], &c.rec[5], rl)
             h.len += rl
+            if rl > 0 { contentCame(c) }
         } else if typ == 20 {
             if c.version == TLS_1_2 {
                 if !h.ccsOk || rl != 1 || c.rec[5] != 1 || h.pos != h.len {
@@ -135,6 +145,9 @@ export fn nextHs(c: *TlsConn, h: *Hs, err: *i32) -> *u8 {
 /// Whether every byte received so far belongs to a message that was taken. A record must not hold handshake data from both sides of a
 /// key change (RFC 8446 section 5.1): what is left over came under the old keys, and would be read as if it had come under the new.
 export fn atBoundary(h: *Hs) -> bool { return h.pos == h.len }
+
+/// TLS_OK `atBoundary`, else the error. Also for the end of the peer's flight: it cannot have more to say before it has our answer.
+export fn boundary(c: *TlsConn, h: *Hs) -> i32 { return atBoundary(h) ? TLS_OK : refuse(c, ALERT_UNEXPECTED_MESSAGE) }
 
 /// Sends one handshake message (header included), adding it to the transcript.
 export fn sendHs(c: *TlsConn, h: *Hs, msg: *u8, n: usize) -> bool {
