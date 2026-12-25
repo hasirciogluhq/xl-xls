@@ -12,6 +12,8 @@ validation of certificates. No external library is linked.
 xl pkg install github.com/hasirciogluhq/xl-xls
 ```
 
+It needs the stdlib 1.10.0 or newer.
+
 ## Client
 
 ```xlang
@@ -87,8 +89,7 @@ bareSetClock(now)                 // certificates have dates
 trustSetBundlePem(roots, length)
 ```
 
-[test/e2e/bare/x86_64.xl](test/e2e/bare/x86_64.xl) is a whole x86-64 kernel in which a client and a server talk to each other. This
-needs a stdlib with `std/sys/bare` (newer than 1.9.0).
+[test/e2e/bare/x86_64.xl](test/e2e/bare/x86_64.xl) is a whole x86-64 kernel in which a client and a server talk to each other.
 
 ## What is supported
 
