@@ -2,7 +2,9 @@
 # Builds and runs every test at -O0 and -O2, the two in parallel. What runs depends on the host:
 #   everywhere      test/unit/*.test.xl; test/e2e/over.xl (TLS over a stream the program brings); test/e2e/client.xl against
 #                   test/e2e/server.xl, with an RSA and an ECDSA certificate, TLS 1.3 and TLS 1.2
-#   with openssl    test/e2e/retry.xl: a server that takes only P-256 or P-384 (another implementation as the peer)
+#                   test/e2e/config.xl: ALPN, certificates by name and of clients, alerts
+#   with openssl    another implementation as the peer. test/e2e/retry.xl: a server that takes only P-256 or P-384;
+#                   test/e2e/peer.xl: client certificates and ALPN in both roles
 #   Linux x86-64    test/e2e/bare/x86_64.xl: client and server in a kernel, booted in QEMU (built only when it is missing)
 #   test/run.sh [xlc] [stdlib dir]        (defaults: $XLC, else `xlc` on PATH; $XLANG_STD)
 set -u
@@ -71,6 +73,33 @@ retry() {  # port group flags...
   return $status
 }
 
+# Client certificates and ALPN: our client with a server that asks for one, and our server with a client that has one.
+mutual() {  # port version flags...
+  local port=$1 version=$2 server status; shift 2
+  build "$e2e/peer.xl" "./peer-$port$exe" -D "tlsPort=$port" "$@" || return 1
+  openssl s_server -accept "127.0.0.1:$port" -cert "$e2e/tls/one.crt" -key "$e2e/tls/one.key" -CAfile "$e2e/tls/authority.crt" \
+    -Verify 2 -verify_return_error -alpn postgresql "$version" -www >"$port.log" 2>&1 &
+  server=$!
+  await "$port.log" ACCEPT && timeout 60 "./peer-$port$exe"
+  status=$?
+  kill $server 2>/dev/null
+  [ $status = 0 ] || cat "$port.log"
+  return $status
+}
+
+mutualServer() {  # port version flags...
+  local port=$1 version=$2 server; shift 2
+  build "$e2e/peer.xl" "./peer-$port$exe" -D "tlsPort=$port" -D peerServer=1 "$@" || return 1
+  "./peer-$port$exe" >"$port.log" 2>&1 &
+  server=$!
+  await "$port.log" ACCEPT || return 1
+  { echo hello; sleep 1; } | timeout 20 openssl s_client -connect "127.0.0.1:$port" -servername localhost -CAfile "$e2e/tls/authority.crt" \
+    -verify_return_error -cert "$e2e/tls/ada.crt" -key "$e2e/tls/ada.key" -alpn h2,postgresql "$version" >"$port.client" 2>&1
+  wait $server && grep -q "ALPN protocol: postgresql" "$port.client" && return 0
+  cat "$port.log" "$port.client"
+  return 1
+}
+
 kernel() {
   "$xlc" "$e2e/bare/x86_64.xl" -M "std=$std" -M "$package=$root/src" -DfeatureDefaultAllocator=true --target x86_64-unknown-none "$@" \
     -o kernel || return 1
@@ -85,6 +114,7 @@ level() {  # -O0 or -O2, in its own directory; first port
   cd "$work/$o" || return
   local t
   for t in tls path; do check "unit $t $o" program "$root/test/unit/$t.test.xl" "$t" "$o"; done
+  check "configurations $o" program "$e2e/config.xl" config "$o"
   check "over a stream $o" program "$e2e/over.xl" over "$o"
   check "client and server, RSA $o" pair rsa "$port" "$o"
   check "client and server, ECDSA $o" pair ec $((port + 1)) "$o" -D tlsEc=1
@@ -93,6 +123,10 @@ level() {  # -O0 or -O2, in its own directory; first port
   if [ -z "$exe" ] && command -v openssl >/dev/null; then
     check "HelloRetryRequest P-256 $o" retry $((port + 4)) P-256 "$o"
     check "HelloRetryRequest P-384 $o" retry $((port + 5)) P-384 "$o"
+    check "client certificate $o" mutual $((port + 6)) -tls1_3 "$o"
+    check "client certificate, RSA, TLS 1.2 $o" mutual $((port + 7)) -tls1_2 "$o" -D tls12=1 -D rsa=1
+    check "client certificate at the server $o" mutualServer $((port + 8)) -tls1_3 "$o"
+    check "client certificate at the server, TLS 1.2 $o" mutualServer $((port + 9)) -tls1_2 "$o"
   fi
   [ "$(uname -sm)" = "Linux x86_64" ] || return
   if [ -f "$std/sys/bare.xl" ]; then check "kernel $o" kernel "$o"

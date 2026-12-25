@@ -1,6 +1,6 @@
 // xl-xls/server12: the TLS 1.2 server after the ClientHello, ECDHE only (RFC 5246 section 7.3, RFC 8422):
-//   server   ServerHello, Certificate, ServerKeyExchange (named curve + point, signed), ServerHelloDone
-//   client   ClientKeyExchange, ChangeCipherSpec, Finished
+//   server   ServerHello, Certificate, ServerKeyExchange (named curve + point, signed), [CertificateRequest], ServerHelloDone
+//   client   [Certificate], ClientKeyExchange, [CertificateVerify], ChangeCipherSpec, Finished
 //   server   ChangeCipherSpec, Finished
 // The ServerHello carries an empty session id (no resumption), echoes renegotiation_info, extended_master_secret
 // and ec_point_formats when the client sent them, and ends its random with the downgrade sentinel when TLS 1.3 is
@@ -8,36 +8,20 @@
 from "std/sys" import sysRandom
 from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_SIGNATURE, TLS_ERR_FINISHED, TLS_ERR_ENTROPY
 from "conn" import TLS_1_3, suiteChacha
-from "credentials" import TlsCredentials
+from "config" import TlsServerConfig
 from "keys" import trHash, trUpdate, master12, keyBlock12, finished12
-from "handshake" import Hs, ServerHs, Kex, nextHs, sendHs, sendCcs, kexNew, kexShared
+from "handshake" import Hs, ServerHs, Kex, nextHs, sendHs, sendCcs, kexNew, kexShared, answerProtocol
+from "auth" import Chain, sendCertificate, sendRequest, readClient, checkVerify
 from "sign" import signWith
-from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, get24, copyBytes, ctEq
+from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, copyBytes, ctEq
 
 global DOWNGRADE_12: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
 
-/// The TLS 1.2 Certificate message from the credentials' TLS 1.3 list: the same entries without the per-certificate
-/// extensions (RFC 5246 section 7.4.2). Returns its length.
-fn certificate12(cr: *TlsCredentials, out: *u8) -> usize {
-    local n: usize = 0
-    emit(out, &n, 11)
-    emit24(out, &n, 0)
-    emit24(out, &n, 0)
-    local at: usize = 0
-    while at < cr.listLen {
-        local dl = get24(&cr.list[at])
-        emitBytes(out, &n, &cr.list[at], 3 + dl)
-        at += 3 + dl + 2
-    }
-    patch24(out, 1, n - 4)
-    patch24(out, 4, n - 7)
-    return n
-}
-
-export fn server12(c: *TlsConn, h: *Hs, cr: *TlsCredentials, s: *ServerHs, tmp: *u8) -> i32 {
+export fn server12(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> i32 {
+    local tmp = h.out
     local random: [u8; 32] = [0; 32]
     if !sysRandom(&random[0], 32) { return TLS_ERR_ENTROPY }
-    if cr.maxVersion >= TLS_1_3 { copyBytes(&random[24], &DOWNGRADE_12[0], 8) }
+    if cfg.maxVersion >= TLS_1_3 { copyBytes(&random[24], &DOWNGRADE_12[0], 8) }
 
     // ---- ServerHello
     local n: usize = 0
@@ -48,7 +32,7 @@ export fn server12(c: *TlsConn, h: *Hs, cr: *TlsCredentials, s: *ServerHs, tmp: 
     emit(tmp, &n, 0)                                          // no session id: nothing to resume
     emit16(tmp, &n, c.suite as usize)
     emit(tmp, &n, 0)
-    if s.reneg || s.ems || s.pointFormats {
+    if s.reneg || s.ems || s.pointFormats || c.protocolLen > 0 {
         local extAt = n
         emit16(tmp, &n, 0)
         if s.reneg {
@@ -66,11 +50,12 @@ export fn server12(c: *TlsConn, h: *Hs, cr: *TlsCredentials, s: *ServerHs, tmp: 
             emit(tmp, &n, 1)
             emit(tmp, &n, 0)
         }
+        if c.protocolLen > 0 { answerProtocol(tmp, &n, c) }
         patch16(tmp, extAt, n - extAt - 2)
     }
     patch24(tmp, 1, n - 4)
     if !sendHs(c, h, tmp, n) { return TLS_ERR_IO }
-    if !sendHs(c, h, tmp, certificate12(cr, tmp)) { return TLS_ERR_IO }
+    if !sendCertificate(c, h, s.credentials) { return TLS_ERR_IO }
 
     // ---- ServerKeyExchange: params = curve_type 3 (named_curve) || group || point; the signature covers
     //      client_random || server_random || params (RFC 8422 section 5.4)
@@ -85,7 +70,7 @@ export fn server12(c: *TlsConn, h: *Hs, cr: *TlsCredentials, s: *ServerHs, tmp: 
     emit(&signed[0], &pl, k.pubLen as u8)
     emitBytes(&signed[0], &pl, &k.pub[0], k.pubLen)
     local sig: [u8; 512] = [0; 512]
-    local sigLen = signWith(&cr.key, s.scheme, &signed[0], pl, &sig[0])
+    local sigLen = signWith(&s.credentials.key, s.scheme, &signed[0], pl, &sig[0])
     if sigLen == 0 { return TLS_ERR_SIGNATURE }
     n = 0
     emit(tmp, &n, 12)
@@ -95,13 +80,23 @@ export fn server12(c: *TlsConn, h: *Hs, cr: *TlsCredentials, s: *ServerHs, tmp: 
     emit16(tmp, &n, sigLen)
     emitBytes(tmp, &n, &sig[0], sigLen)
     if !sendHs(c, h, tmp, n) { return TLS_ERR_IO }
+    if cfg.clientRoots != nil && !sendRequest(c, h) { return TLS_ERR_IO }
     local done: [u8; 4] = [14, 0, 0, 0]
     if !sendHs(c, h, &done[0], 4) { return TLS_ERR_IO }
 
-    // ---- ClientKeyExchange: the client's point (opaque <1..2^8-1>)
+    // ---- [Certificate], ClientKeyExchange: the client's point (opaque <1..2^8-1>)
     local err: i32 = TLS_OK
     local m = nextHs(c, h, &err)
     if m == nil { return err }
+    local chain: Chain = Chain { }
+    if cfg.clientRoots != nil {
+        if m[0] != 11 { return TLS_ERR_PROTOCOL }
+        local r = readClient(c, m, h.msgLen, &chain, cfg)
+        if r != TLS_OK { return r }
+        trUpdate(&h.th, m, h.msgLen)
+        m = nextHs(c, h, &err)
+        if m == nil { return err }
+    }
     local bl = h.msgLen - 4
     if m[0] != 16 || bl < 1 || 1 + (m[4] as usize) != bl { return TLS_ERR_PROTOCOL }
     local pms: [u8; 48] = [0; 48]
@@ -116,6 +111,16 @@ export fn server12(c: *TlsConn, h: *Hs, cr: *TlsCredentials, s: *ServerHs, tmp: 
     local ivLen: usize = suiteChacha(c.suite as usize) ? 12 : 4
     keyBlock12(c.hashAlg, &master[0], &s.random[0], &random[0], c.keyLen, ivLen,
                &c.rKey[0], &c.wKey[0], &c.rIv[0], &c.wIv[0])
+
+    // ---- [CertificateVerify]
+    if chain.count > 0 {
+        m = nextHs(c, h, &err)
+        if m == nil { return err }
+        if m[0] != 15 { return TLS_ERR_PROTOCOL }
+        local r = checkVerify(c, h, m, h.msgLen, &chain.certs[0], false)
+        if r != TLS_OK { return r }
+        trUpdate(&h.th, m, h.msgLen)
+    }
 
     // ---- the client's ChangeCipherSpec (nextHs switches the read keys) and Finished
     h.ccsOk = true

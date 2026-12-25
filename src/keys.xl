@@ -30,8 +30,11 @@ export fn trUpdate(t: *Transcript, p: *u8, n: usize) {
 }
 
 /// The hash of everything added so far (the transcript keeps running); returns its length, 32 or 48.
-export fn trHash(t: *Transcript, out: *u8) -> usize {
-    if t.alg == DIGEST_SHA384 {
+export fn trHash(t: *Transcript, out: *u8) -> usize { return trHashOf(t, t.alg, out) }
+
+/// `trHash` with DIGEST_SHA256 or DIGEST_SHA384 whatever the suite: a TLS 1.2 client signs with the hash of its signature scheme.
+export fn trHashOf(t: *Transcript, alg: i32, out: *u8) -> usize {
+    if alg == DIGEST_SHA384 {
         sha512Final(&t.s384, out)
         return 48
     }

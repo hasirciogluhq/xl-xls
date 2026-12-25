@@ -1,23 +1,26 @@
 // xl-xls/server: the server entry points and the ClientHello, after which `server13` or `server12` finishes the
-// handshake. The server takes the newest version both sides allow (`TlsCredentials.minVersion` / `maxVersion`),
+// handshake. The server takes the newest version both sides allow (`TlsServerConfig`), the certificate for the name the client asked for,
 // the client's first cipher suite it supports (for TLS 1.2 one that matches the key type: ECDSA suites for an EC
 // key, RSA suites for an RSA key), its first group among x25519, P-256 and P-384, and a signature scheme for the key
 // (`pickScheme`). A TLS 1.3 client whose key shares are all for groups the server does not have (X25519MLKEM768)
-// gets a HelloRetryRequest for the first group in its list that the server has. No client certificates, no resumption.
+// gets a HelloRetryRequest for the first group in its list that the server has. No resumption.
 // A TLS 1.2 ClientHello carrying TLS_FALLBACK_SCSV while TLS 1.3 is allowed is a downgrade (RFC 7507 section 3).
 from "std/sys" import sysMap, sysUnmap
-from "x509/cert" import KEY_RSA, KEY_EC_P384
+from "std/str" import fromParts
+from "config" import TlsServerConfig
+from "truststore" import coversHost
+from "x509/cert" import Cert, parse, KEY_RSA, KEY_EC_P384
 from "conn" import TlsConn, TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_VERSION, TLS_ERR_MEMORY
-from "conn" import TLS_ERR_UNSUPPORTED, TLS_ERR_FINISHED, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
+from "conn" import TLS_ERR_UNSUPPORTED, TLS_ERR_CREDENTIALS, TLS_ERR_ALPN, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
 from "conn" import TlsTransport, connReset, connOpenOver, setSuite, isSuite13, isSuite12, suiteEcdsa
 from "credentials" import TlsCredentials
 from "keys" import trInit, trUpdate
-from "record" import fail, sendAlert
-from "handshake" import Hs, ServerHs, HS_BUF, GROUP_P256, GROUP_P384, nextHs, groupKnown
+from "record" import fail
+from "handshake" import Hs, ServerHs, HS_BUF, GROUP_P256, GROUP_P384, nextHs, groupKnown, atBoundary, protocolsFit, chooseProtocol
 from "sign" import pickScheme
 from "server13" import server13, retry13
 from "server12" import server12
-from "wire" import get16, copyBytes, ctEq
+from "wire" import get16, get24, copyBytes, ctEq
 
 /// The first group of a supported_groups list that the server has, or 0.
 fn firstKnown(groups: *u8, len: usize) -> usize {
@@ -29,8 +32,86 @@ fn firstKnown(groups: *u8, len: usize) -> usize {
     return 0
 }
 
+/// What the ClientHello says about certificates.
+struct Wants {
+    v13: bool
+    suites: *u8              // TLS 1.2: decides between ECDSA and RSA
+    suitesLen: usize
+    schemes: *u8             // signature_algorithms
+    schemesLen: usize
+    groups: *u8
+    groupsLen: usize
+}
+
+/// The first TLS 1.2 suite of the client for a certificate with an EC (`ec`) or an RSA key, or 0.
+fn suite12(w: *Wants, ec: bool) -> usize {
+    local i: usize = 0
+    while i < w.suitesLen {
+        local cs = get16(&w.suites[i])
+        if isSuite12(cs) && suiteEcdsa(cs) == ec { return cs }
+        i += 2
+    }
+    return 0
+}
+
+fn hasGroup(w: *Wants, group: usize) -> bool {
+    local i: usize = 0
+    while i + 1 < w.groupsLen {
+        if get16(&w.groups[i]) == group { return true }
+        i += 2
+    }
+    return false
+}
+
+/// The signature scheme for the key of `cr` that this client can check, or 0.
+fn schemeFor(w: *Wants, cr: *TlsCredentials) -> usize {
+    local ec = cr.key.keyType != KEY_RSA
+    if !w.v13 {
+        if suite12(w, ec) == 0 { return 0 }
+        // an ECDSA certificate's curve must be one the client listed too (RFC 8422 section 5.1)
+        if ec && w.groupsLen > 0 && !hasGroup(w, cr.key.keyType == KEY_EC_P384 ? GROUP_P384 : GROUP_P256) { return 0 }
+    }
+    return w.schemes == nil ? 0 : pickScheme(cr.key.keyType, w.schemes, w.schemesLen, w.v13)
+}
+
+/// Whether the certificate of `cr` names the server the client asked for.
+fn named(c: *TlsConn, cr: *TlsCredentials) -> bool {
+    local leaf: Cert = Cert { }
+    return parse(&leaf, fromParts(&cr.list[3], get24(cr.list))) && coversHost(&leaf, &c.serverName[0])
+}
+
+/// Sets the credentials and the signature scheme of `s`; false when the client can check none of them.
+fn chooseCredentials(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, w: *Wants) -> bool {
+    s.scheme = 0
+    for p in cfg.credentials {
+        local scheme = schemeFor(w, *p)
+        if scheme == 0 { continue }
+        local match = c.serverNameLen > 0 && cfg.credentials.length() > 1 && named(c, *p)
+        if s.scheme == 0 || match {
+            s.credentials = *p
+            s.scheme = scheme
+        }
+        if match { break }
+    }
+    return s.scheme != 0
+}
+
+/// Keeps the host_name of the server_name extension `e[0..el]` in `c`: a two-byte list length, then a type byte (0) and a two-byte length
+/// before the name (RFC 6066 section 3). No other type exists.
+fn readServerName(c: *TlsConn, e: *u8, el: usize) -> bool {
+    if el < 5 || 2 + get16(e) != el { return false }
+    if e[2] != 0 { return true }
+    local n = get16(&e[3])
+    if n == 0 || n > 254 || 5 + n != el { return false }
+    for i in 0..n { if e[5 + i] == 0 { return false } }
+    copyBytes(&c.serverName[0], &e[5], n)
+    c.serverName[n] = 0                                          // `coversHost` takes a C string
+    c.serverNameLen = n
+    return true
+}
+
 /// Parses the ClientHello `body[0..blen]` and chooses version, suite, group and signature scheme.
-fn readClientHello(c: *TlsConn, cr: *TlsCredentials, s: *ServerHs, body: *u8, blen: usize) -> i32 {
+fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, blen: usize) -> i32 {
     if blen < 2 + 32 + 1 { return TLS_ERR_PROTOCOL }
     local legacy = get16(&body[0])
     copyBytes(&s.random[0], &body[2], 32)
@@ -55,6 +136,8 @@ fn readClientHello(c: *TlsConn, cr: *TlsCredentials, s: *ServerHs, body: *u8, bl
     local groups: *u8 = nil
     local gLen: usize = 0
     local uncompressed = false
+    c.serverNameLen = 0
+    c.protocolLen = 0
     s.shareLen = 0
     s.ems = false
     s.reneg = false
@@ -117,6 +200,11 @@ fn readClientHello(c: *TlsConn, cr: *TlsCredentials, s: *ServerHs, body: *u8, bl
             } else if et == 0xff01 {
                 if el != 1 || e[0] != 0 { return TLS_ERR_PROTOCOL }    // the initial handshake
                 s.reneg = true
+            } else if et == 0 {
+                if !readServerName(c, e, el) { return TLS_ERR_PROTOCOL }
+            } else if et == 16 {
+                local r = chooseProtocol(c, &cfg.protocols, e, el)
+                if r != TLS_OK { return r }
             }
             at += el
         }
@@ -129,7 +217,8 @@ fn readClientHello(c: *TlsConn, cr: *TlsCredentials, s: *ServerHs, body: *u8, bl
         i += 2
     }
 
-    if svSeen && offers13 && cr.maxVersion >= TLS_1_3 {
+    local w: Wants = Wants { v13: false, suites: suites, suitesLen: csLen, schemes: sa, schemesLen: saLen, groups: groups, groupsLen: gLen }
+    if svSeen && offers13 && cfg.maxVersion >= TLS_1_3 {
         local pick: usize = 0
         i = 0
         while i < csLen && pick == 0 {
@@ -137,58 +226,37 @@ fn readClientHello(c: *TlsConn, cr: *TlsCredentials, s: *ServerHs, body: *u8, bl
             i += 2
         }
         if pick == 0 { return TLS_ERR_UNSUPPORTED }
-        s.scheme = sa == nil ? 0 : pickScheme(cr.key.keyType, sa, saLen, true)
-        if s.scheme == 0 { return TLS_ERR_UNSUPPORTED }
+        w.v13 = true
+        if !chooseCredentials(c, cfg, s, &w) { return TLS_ERR_UNSUPPORTED }
         // Without a usable share: the group a HelloRetryRequest names.
         if s.shareLen == 0 { s.group = firstKnown(groups, gLen) }
         if s.group == 0 { return TLS_ERR_UNSUPPORTED }
         setSuite(c, TLS_1_3, pick)
         return TLS_OK
     }
-    if !(svSeen ? offers12 : legacy >= TLS_1_2) || cr.minVersion > TLS_1_2 { return TLS_ERR_VERSION }
-    if fallback && cr.maxVersion >= TLS_1_3 { return TLS_ERR_DOWNGRADE }
-    local ec = cr.key.keyType != KEY_RSA
-    local pick: usize = 0
-    i = 0
-    while i < csLen && pick == 0 {
-        local cs = get16(&suites[i])
-        if isSuite12(cs) && suiteEcdsa(cs) == ec { pick = cs }
-        i += 2
-    }
-    if pick == 0 { return TLS_ERR_UNSUPPORTED }
+    if !(svSeen ? offers12 : legacy >= TLS_1_2) || cfg.minVersion > TLS_1_2 { return TLS_ERR_VERSION }
+    if fallback && cfg.maxVersion >= TLS_1_3 { return TLS_ERR_DOWNGRADE }
+    if !chooseCredentials(c, cfg, s, &w) { return TLS_ERR_UNSUPPORTED }
     // no supported_groups: RFC 8422 section 4 lets the server choose; P-256 is the one every client has
     s.group = gLen == 0 ? GROUP_P256 : firstKnown(groups, gLen)
     if s.group == 0 || (s.pointFormats && !uncompressed) { return TLS_ERR_UNSUPPORTED }
-    // an ECDSA certificate's curve must be one the client listed too (RFC 8422 section 5.1)
-    if ec && gLen > 0 {
-        local curve: usize = cr.key.keyType == KEY_EC_P384 ? GROUP_P384 : GROUP_P256
-        local listed = false
-        i = 0
-        while i + 1 < gLen {
-            if get16(&groups[i]) == curve { listed = true }
-            i += 2
-        }
-        if !listed { return TLS_ERR_UNSUPPORTED }
-    }
-    s.scheme = sa == nil ? 0 : pickScheme(cr.key.keyType, sa, saLen, false)
-    if s.scheme == 0 { return TLS_ERR_UNSUPPORTED }
-    setSuite(c, TLS_1_2, pick)
+    setSuite(c, TLS_1_2, suite12(&w, s.credentials.key.keyType != KEY_RSA))
     return TLS_OK
 }
 
-fn serverHandshake(c: *TlsConn, h: *Hs, cr: *TlsCredentials, tmp: *u8) -> i32 {
+fn serverHandshake(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig) -> i32 {
     local err: i32 = TLS_OK
     local m = nextHs(c, h, &err)
     if m == nil { return err }
     if m[0] != 1 { return TLS_ERR_PROTOCOL }
     local s: ServerHs = ServerHs { }
-    local r = readClientHello(c, cr, &s, &m[4], h.msgLen - 4)
+    local r = readClientHello(c, cfg, &s, &m[4], h.msgLen - 4)
     if r != TLS_OK { return r }
     trInit(&h.th)
     h.th.alg = c.hashAlg
     trUpdate(&h.th, m, h.msgLen)
     if c.version == TLS_1_3 && s.shareLen == 0 {
-        r = retry13(c, h, &s, tmp)
+        r = retry13(c, h, &s)
         if r != TLS_OK { return r }
         m = nextHs(c, h, &err)
         if m == nil { return err }
@@ -196,59 +264,48 @@ fn serverHandshake(c: *TlsConn, h: *Hs, cr: *TlsCredentials, tmp: *u8) -> i32 {
         // The second ClientHello repeats the first apart from the key share, so it must lead to the same choices.
         local again: ServerHs = ServerHs { }
         local suite = c.suite
-        r = readClientHello(c, cr, &again, &m[4], h.msgLen - 4)
+        r = readClientHello(c, cfg, &again, &m[4], h.msgLen - 4)
         if r != TLS_OK { return r }
-        if c.version != TLS_1_3 || c.suite != suite || again.shareLen == 0 || again.group != s.group ||
+        if c.version != TLS_1_3 || c.suite != suite || again.shareLen == 0 || again.group != s.group || again.credentials != s.credentials ||
            !ctEq(&again.random[0], &s.random[0], 32) {
             return TLS_ERR_PROTOCOL
         }
         trUpdate(&h.th, m, h.msgLen)
         again.retried = true
-        return server13(c, h, cr, &again, tmp)
+        return atBoundary(h) ? server13(c, h, cfg, &again) : TLS_ERR_PROTOCOL
     }
-    return c.version == TLS_1_3 ? server13(c, h, cr, &s, tmp) : server12(c, h, cr, &s, tmp)
-}
-
-/// The alert a failed server handshake sends (RFC 8446 section 6.2), 0 for none.
-fn alertFor(code: i32) -> u8 {
-    switch code {
-        case TLS_ERR_VERSION { return 70 }                       // protocol_version
-        case TLS_ERR_UNSUPPORTED { return 40 }                   // handshake_failure
-        case TLS_ERR_PROTOCOL { return 50 }                      // decode_error
-        case TLS_ERR_FINISHED { return 51 }                      // decrypt_error
-        case TLS_ERR_DOWNGRADE { return 86 }                     // inappropriate_fallback
-        default { return 0 }
-    }
+    if c.version != TLS_1_3 { return server12(c, h, cfg, &s) }
+    return atBoundary(h) ? server13(c, h, cfg, &s) : TLS_ERR_PROTOCOL
 }
 
 /// `tlsHandshake` over the open stream `over` instead of a socket. `tlsClose` leaves `over` open. The credentials are only read,
 /// so any number of threads can use the same ones at once.
 /// @contract one caller at a time: `tlsRead` may have to send (a KeyUpdate, an alert), so it does not overlap a `tlsWrite` that waits.
 export fn tlsServerOver(c: *TlsConn, over: TlsTransport, cr: *TlsCredentials) -> i32 {
+    local cfg = TlsServerConfig(cr)
+    return tlsServerOverWith(c, over, &cfg)
+}
+
+/// `tlsServerOver` with a configuration.
+export fn tlsServerOverWith(c: *TlsConn, over: TlsTransport, cfg: *TlsServerConfig) -> i32 {
     connReset(c)
     local r = connOpenOver(c, over)
-    return r != TLS_OK ? r : serverStart(c, cr)
+    return r != TLS_OK ? r : serverStart(c, cfg)
 }
 
 /// The handshake on the opened `c`, which is closed when it fails.
-export fn serverStart(c: *TlsConn, cr: *TlsCredentials) -> i32 {
-    local tmp = sysMap(HS_BUF * 2) as *u8
-    if tmp == nil {
-        c.open = false
-        return fail(c, TLS_ERR_MEMORY)
-    }
+export fn serverStart(c: *TlsConn, cfg: *TlsServerConfig) -> i32 {
+    if cfg.credentials.isEmpty() { return fail(c, TLS_ERR_CREDENTIALS) }
+    if !protocolsFit(&cfg.protocols) { return fail(c, TLS_ERR_ALPN) }
     local hs: Hs = Hs { }
-    hs.buf = &tmp[HS_BUF]
+    hs.buf = sysMap(HS_BUF * 2) as *u8
+    if hs.buf == nil { return fail(c, TLS_ERR_MEMORY) }
+    hs.out = &hs.buf[HS_BUF]
     hs.len = 0
     hs.pos = 0
     hs.ccsOk = false
-    local r = serverHandshake(c, &hs, cr, tmp)
-    sysUnmap(tmp as *void, HS_BUF * 2)
-    if r != TLS_OK {
-        local a = alertFor(r)
-        if a != 0 { sendAlert(c, 2, a) }
-        c.open = false                                            // no close_notify after a failed handshake
-        return fail(c, r)
-    }
-    return TLS_OK
+    local r = serverHandshake(c, &hs, cfg)
+    sysUnmap(hs.buf as *void, HS_BUF * 2)
+    if r == TLS_ERR_DOWNGRADE { return fail(c, r, 86) }            // inappropriate_fallback (RFC 7507 section 3)
+    return r != TLS_OK ? fail(c, r) : TLS_OK
 }

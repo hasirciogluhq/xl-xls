@@ -1,0 +1,227 @@
+// What `TlsClientConfig` and `TlsServerConfig` choose, one connection per case, in TLS 1.3 and 1.2: the application protocol, the
+// certificate by server name, certificates of clients, and the alert each side sends when it refuses.
+from "std" import Vec, IpAddr, String, Thread, threadStart, threadJoin, ipv4, println, fromC
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsCredentials, TlsClientConfig, TlsServerConfig, RootStore, TLS_OK, TLS_1_2, TLS_1_3
+from "github.com/hasirciogluhq/xl-xls" import TLS_ERR_ALERT, TLS_ERR_ALPN, TLS_ERR_CERT, TLS_ERR_CREDENTIALS, TLS_ERR_VERSION
+from "github.com/hasirciogluhq/xl-xls" import TRUST_EMPTY_CHAIN, TRUST_UNKNOWN_ISSUER, TRUST_PURPOSE, TRUST_NO_ROOTS
+from "github.com/hasirciogluhq/xl-xls" import tlsLoadCredentialsPem, tlsConnectAddrsWith, tlsHandshakeWith, tlsRead, tlsWrite, tlsClose, tlsErrorText
+from "github.com/hasirciogluhq/xl-xls" import tlsProtocol, tlsServerName, tlsPeerCertificate, tlsListen
+from "std/sys" import sysTcpAccept, sysLocalAddr, sysClose, sysWouldBlock
+from "tls/people" import authority, one, oneKey, two, twoKey, ada, adaKey, alan, alanKey, grace, graceKey, mallory, malloryKey
+
+global failures: i32
+global listener: i32
+global port: u16
+global oneCred: TlsCredentials
+global twoCred: TlsCredentials
+global adaCred: TlsCredentials
+global alanCred: TlsCredentials
+global graceCred: TlsCredentials
+global malloryCred: TlsCredentials
+
+/// What the server saw of the last connection.
+class Seen {
+    result: i32
+    trust: i32
+    alert: u8
+    protocol: String
+    name: String
+    peer: usize              // bytes of the client's certificate
+
+    fn init(self) {
+        self.result = 1
+        self.trust = 0
+        self.alert = 0
+        self.protocol = String()
+        self.name = String()
+        self.peer = 0
+    }
+}
+
+global seen: *Seen
+
+fn serve(p: *void) {
+    local fd = sysTcpAccept(listener)
+    while sysWouldBlock(fd as i64) { fd = sysTcpAccept(listener) }
+    local c: TlsConn = TlsConn { }
+    seen.result = tlsHandshakeWith(fd, p as *TlsServerConfig, &c)
+    seen.trust = c.trust
+    seen.alert = c.alert
+    if seen.result != TLS_OK { return }
+    seen.protocol = tlsProtocol(&c)
+    seen.name = tlsServerName(&c)
+    seen.peer = tlsPeerCertificate(&c).length()
+    local b: [u8; 4] = [0; 4]
+    if tlsRead(&c, &b[0], 4) == 4 { tlsWrite(&c, &b[0], 4) }
+    tlsClose(&c)
+}
+
+/// One side of a finished case.
+class Case {
+    c: TlsConn
+    result: i32              // of the handshake, or of the exchange after it when that failed
+    protocol: String
+    peer: String
+
+    /// Connects to a server with the configuration `s` and sends four bytes back and forth.
+    fn init(self, host: *u8, cfg: *TlsClientConfig, s: *TlsServerConfig) {
+        if seen != nil { delete seen }
+        seen = new Seen()
+        self.c = TlsConn { }
+        self.protocol = String()
+        self.peer = String()
+        local server = threadStart(serve, s as *void)
+        local addrs = Vec<IpAddr>()
+        addrs.push(ipv4(0x7F000001))
+        self.result = tlsConnectAddrsWith(&self.c, &addrs, port, host, cfg)
+        if self.result == TLS_OK {
+            self.protocol = tlsProtocol(&self.c)
+            self.peer = tlsPeerCertificate(&self.c)
+            // In TLS 1.3 the server refuses a client certificate after the client is done: the first read tells.
+            local b: [u8; 4] = [0; 4]
+            tlsWrite(&self.c, "ping", 4)
+            local n = tlsRead(&self.c, &b[0], 4)
+            if n != 4 { self.result = n < 0 ? n as i32 : -100 }
+        }
+        tlsClose(&self.c)
+        threadJoin(server)
+    }
+}
+
+fn check(ok: bool, what: str, version: u16) {
+    if ok { return }
+    println("FAIL [{}] {}: server {} trust {} alert {}", version == TLS_1_3 ? "1.3" : "1.2", what, seen.result, seen.trust, seen.alert)
+    failures++
+}
+
+fn load(cr: *TlsCredentials, cert: str, key: str) {
+    if tlsLoadCredentialsPem(cr, cert.ptr, cert.len, key.ptr, key.len) != TLS_OK {
+        println("FAIL: credentials")
+        failures++
+    }
+}
+
+fn protocols(version: u16, roots: *RootStore) {
+    local s = TlsServerConfig(&oneCred)
+    s.protocols.push(String("h2"))
+    s.protocols.push(String("http/1.1"))
+    local c = TlsClientConfig()
+    c.maxVersion = version
+    c.roots = roots
+    c.protocols.push(String("http/1.1"))
+    c.protocols.push(String("h2"))
+    local both = Case("localhost", &c, &s)
+    check(both.result == TLS_OK && both.protocol.equals("h2") && seen.protocol.equals("h2"), "the server's order decides", version)
+    check(both.c.version == version, "the version", version)
+
+    local plain = TlsClientConfig()
+    plain.maxVersion = version
+    plain.roots = roots
+    local none = Case("localhost", &plain, &s)
+    check(none.result == TLS_OK && none.protocol.length() == 0 && seen.protocol.length() == 0, "a client without ALPN", version)
+
+    local quiet = TlsServerConfig(&oneCred)
+    local ignored = Case("localhost", &c, &quiet)
+    check(ignored.result == TLS_OK && ignored.protocol.length() == 0, "a server without ALPN", version)
+
+    plain.protocols.push(String("imap"))
+    local apart = Case("localhost", &plain, &s)
+    check(apart.result == TLS_ERR_ALERT && apart.c.alert == 120 && seen.result == TLS_ERR_ALPN, "nothing in common", version)
+}
+
+fn names(version: u16, roots: *RootStore) {
+    local s = TlsServerConfig()
+    s.credentials.push(&oneCred)
+    s.credentials.push(&twoCred)
+    local c = TlsClientConfig()
+    c.maxVersion = version
+    c.roots = roots
+    local first = Case("one.example", &c, &s)
+    check(first.result == TLS_OK && seen.name.equals("one.example"), "the first certificate", version)
+    local second = Case("www.two.example", &c, &s)
+    check(second.result == TLS_OK && seen.name.equals("www.two.example"), "the second, by its wildcard", version)
+    check(!first.peer.equals(second.peer.asStr()), "two different certificates", version)
+    local other = Case("three.example", &c, &s)
+    check(other.result == TLS_ERR_CERT && seen.result == TLS_ERR_ALERT && seen.alert == 42, "a name nobody has", version)
+}
+
+fn clients(version: u16, roots: *RootStore) {
+    local s = TlsServerConfig(&oneCred)
+    s.clientRoots = roots
+    local c = TlsClientConfig()
+    c.maxVersion = version
+    c.roots = roots
+    local people: [*TlsCredentials; 3] = [&adaCred, &alanCred, &graceCred]
+    for p in people {
+        c.credentials = *p
+        local r = Case("localhost", &c, &s)
+        check(r.result == TLS_OK && seen.peer == (*p).listLen - 5, "a client with a certificate", version)
+    }
+
+    c.credentials = &malloryCred
+    local bad = Case("localhost", &c, &s)
+    check(bad.result == TLS_ERR_ALERT && bad.c.alert == 48 && seen.trust == TRUST_UNKNOWN_ISSUER, "a certificate of another CA", version)
+    c.credentials = &twoCred
+    local server = Case("localhost", &c, &s)
+    check(server.result == TLS_ERR_ALERT && server.c.alert == 43 && seen.trust == TRUST_PURPOSE, "a server's certificate", version)
+
+    c.credentials = nil
+    local nobody = Case("localhost", &c, &s)
+    check(nobody.result == TLS_ERR_ALERT && nobody.c.alert == (version == TLS_1_3 ? 116 : 40) && seen.result == TLS_ERR_CERT &&
+          seen.trust == TRUST_EMPTY_CHAIN, "no certificate", version)
+    s.clientRequired = false
+    local anyone = Case("localhost", &c, &s)
+    check(anyone.result == TLS_OK && seen.result == TLS_OK && seen.peer == 0, "no certificate, not required", version)
+    c.credentials = &malloryCred
+    local worse = Case("localhost", &c, &s)
+    check(worse.result == TLS_ERR_ALERT && seen.result == TLS_ERR_CERT, "not required, but wrong", version)
+
+    // a client that was not asked shows nothing
+    c.credentials = &adaCred
+    local plain = TlsServerConfig(&oneCred)
+    local unasked = Case("localhost", &c, &plain)
+    check(unasked.result == TLS_OK && seen.peer == 0, "not asked", version)
+}
+
+@entry fn main() -> i32 {
+    load(&oneCred, one, oneKey)
+    load(&twoCred, two, twoKey)
+    load(&adaCred, ada, adaKey)
+    load(&alanCred, alan, alanKey)
+    load(&graceCred, grace, graceKey)
+    load(&malloryCred, mallory, malloryKey)
+    listener = tlsListen(0x7F000001, 0)
+    local ip = ipv4(0)
+    port = sysLocalAddr(listener, &ip) as u16
+
+    local roots = RootStore()
+    if roots.addPem(authority) != 1 { failures++ }
+    local versions: [u16; 2] = [TLS_1_3, TLS_1_2]
+    for v in versions {
+        protocols(*v, &roots)
+        names(*v, &roots)
+        clients(*v, &roots)
+    }
+
+    // roots of a configuration stand alone: with none, nothing is trusted
+    local empty = RootStore()
+    local c = TlsClientConfig()
+    c.roots = &empty
+    local s = TlsServerConfig(&oneCred)
+    local lone = Case("localhost", &c, &s)
+    check(lone.result == TLS_ERR_CERT && lone.c.trust == TRUST_NO_ROOTS && seen.alert == 48, "no roots", TLS_1_3)
+
+    // refused before anything is sent
+    local addrs = Vec<IpAddr>()
+    addrs.push(ipv4(0x7F000001))
+    local t: TlsConn = TlsConn { }
+    c.minVersion = 0x0301
+    check(tlsConnectAddrsWith(&t, &addrs, port, "localhost", &c) == TLS_ERR_VERSION, "TLS 1.0", TLS_1_3)
+    c.minVersion = TLS_1_2
+    c.protocols.push(String())
+    check(tlsConnectAddrsWith(&t, &addrs, port, "localhost", &c) == TLS_ERR_ALPN, "an empty protocol name", TLS_1_3)
+
+    sysClose(listener)
+    if failures == 0 { println("config ok") }
+    return failures
+}

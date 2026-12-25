@@ -1,6 +1,5 @@
 // xl-xls/sign: signature schemes (RFC 8446 section 4.2.3): which ones the client offers, what each means for a
-// given certificate key and protocol version, how the server picks one from the client's list, and the signing
-// itself. Supported:
+// given certificate key and protocol version, how one is picked from the peer's list, and the signing itself. Supported:
 //   ecdsa_secp256r1_sha256 0x0403, ecdsa_secp384r1_sha384 0x0503, ecdsa_secp521r1_sha512 0x0603: in TLS 1.3 bound to
 //     the curve; in TLS 1.2 they mean "ECDSA with this hash" on any curve (RFC 8422 section 5.1.3), and the server signs
 //     with its own curve's.
@@ -8,14 +7,14 @@
 //   rsa_pss_rsae_sha256/384/512 0x0804..0x0806: both versions (RFC 8446 section 4.2.3 allows them in TLS 1.2).
 //   rsa_pkcs1_sha256/384/512 0x0401, 0x0501, 0x0601: TLS 1.2 ServerKeyExchange only; TLS 1.3 forbids them in
 //     CertificateVerify (they are still offered for certificate signatures).
-// SHA-1, the RSASSA-PSS-key (`rsa_pss_pss_*`) and the Ed448 schemes are not offered. The server signs with RSA, P-256 and P-384 keys.
+// SHA-1, the RSASSA-PSS-key (`rsa_pss_pss_*`) and the Ed448 schemes are not offered. Our own keys are RSA, P-256 or P-384.
 from "std/sys" import sysRandom
 from "std/crypto/hash/digest" import digest, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512
 from "std/crypto/sig/rsa" import rsaSignPss, rsaSignPkcs1
 from "std/crypto/sig/ecdsa" import ecdsaSign, ECDSA_P256, ECDSA_P384
 from "std/crypto/x509/privkey" import PrivKey
 from "std/str" import fromParts
-from "x509/cert" import Cert, verifySignature, KEY_RSA, KEY_EC_P256, KEY_EC_P384, KEY_EC_P521, KEY_ED25519
+from "x509/cert" import Cert, verifySignature, verifyHash, KEY_RSA, KEY_EC_P256, KEY_EC_P384, KEY_EC_P521, KEY_ED25519
 from "x509/cert" import SIG_ECDSA_SHA256, SIG_ECDSA_SHA384, SIG_ECDSA_SHA512, SIG_RSA_PSS_SHA256, SIG_RSA_PSS_SHA384, SIG_RSA_PSS_SHA512
 from "x509/cert" import SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512, SIG_ED25519
 from "wire" import emit16, get16, copyBytes
@@ -26,6 +25,16 @@ global OFFERED: [u16; 10] = [0x0403, 0x0503, 0x0603, 0x0807, 0x0804, 0x0805, 0x0
 export fn offerSchemes(out: *u8) -> usize {
     local n: usize = 0
     for s in OFFERED { emit16(out, &n, *s as usize) }
+    return n
+}
+
+/// The list for the CertificateRequest of TLS 1.2: only schemes on SHA-256 and SHA-384, the hashes the transcript is kept in.
+export fn offerSchemes12(out: *u8) -> usize {
+    local n: usize = 0
+    for s in OFFERED {
+        local hash = schemeHash(*s as usize)
+        if *s != 0x0807 && (hash == DIGEST_SHA256 || hash == DIGEST_SHA384) { emit16(out, &n, *s as usize) }
+    }
     return n
 }
 
@@ -53,6 +62,12 @@ export fn verifySigned(cert: *Cert, scheme: usize, v13: bool, msg: *u8, mlen: us
     return alg != 0 && verifySignature(cert, alg, fromParts(msg, mlen), fromParts(sig, slen))
 }
 
+/// `verifySigned` for TLS 1.2 with the hash of the message.
+export fn verifySignedHash(cert: *Cert, scheme: usize, hash: *u8, hl: usize, sig: *u8, slen: usize) -> bool {
+    local alg = schemeAlg(scheme, cert, false)
+    return alg != 0 && verifyHash(cert, alg, hash, fromParts(sig, slen))
+}
+
 fn listHas(list: *u8, n: usize, scheme: usize) -> bool {
     local i: usize = 0
     while i + 1 < n {
@@ -62,7 +77,7 @@ fn listHas(list: *u8, n: usize, scheme: usize) -> bool {
     return false
 }
 
-/// The scheme the server signs with: its own preference for the key type, among the client's
+/// The scheme to sign with: our own preference for the key type, among the peer's
 /// signature_algorithms `list[0..n]`. 0 when none fits.
 export fn pickScheme(keyType: i32, list: *u8, n: usize, v13: bool) -> usize {
     if keyType == KEY_EC_P256 { return listHas(list, n, 0x0403) ? 0x0403 : 0 }
@@ -74,7 +89,8 @@ export fn pickScheme(keyType: i32, list: *u8, n: usize, v13: bool) -> usize {
     return 0
 }
 
-fn schemeHash(scheme: usize) -> i32 {
+/// The DIGEST_* of a scheme (0x0807, ed25519, has none).
+export fn schemeHash(scheme: usize) -> i32 {
     local h = scheme >> 8
     if scheme == 0x0805 || h == 5 { return DIGEST_SHA384 }
     if scheme == 0x0806 || h == 6 { return DIGEST_SHA512 }
@@ -98,19 +114,24 @@ fn derInt(v: *u8, size: usize, out: *u8, at: usize) -> usize {
     return p + len
 }
 
-/// Signs `msg[0..mlen]` with the server key and `scheme` (one `pickScheme` chose). Writes the signature to `sig`
+/// Signs `msg[0..mlen]` with the private key `k` and `scheme` (one `pickScheme` chose). Writes the signature to `sig`
 /// (capacity 512) and returns its length, 0 on failure. ECDSA signatures are DER `Ecdsa-Sig-Value`
 /// (RFC 8446 section 4.2.3, RFC 3279 section 2.2.3).
 export fn signWith(k: *PrivKey, scheme: usize, msg: *u8, mlen: usize, sig: *u8) -> usize {
     local alg = schemeHash(scheme)
     local hash: [u8; 64] = [0; 64]
     digest(alg, msg, mlen, &hash[0])
-    local hl: usize = alg == DIGEST_SHA256 ? 32 : alg == DIGEST_SHA384 ? 48 : 64
+    return signHash(k, scheme, &hash[0], alg == DIGEST_SHA256 ? 32 : alg == DIGEST_SHA384 ? 48 : 64, sig)
+}
+
+/// `signWith` for a message whose hash is known already.
+export fn signHash(k: *PrivKey, scheme: usize, hash: *u8, hl: usize, sig: *u8) -> usize {
+    local alg = schemeHash(scheme)
     if k.keyType == KEY_RSA {
-        if (scheme & 0xff) == 1 { return rsaSignPkcs1(&k.n[0], k.nLen, &k.d[0], k.dLen, alg, &hash[0], hl, sig) }
+        if (scheme & 0xff) == 1 { return rsaSignPkcs1(&k.n[0], k.nLen, &k.d[0], k.dLen, alg, hash, hl, sig) }
         local salt: [u8; 64] = [0; 64]
         if !sysRandom(&salt[0], hl) { return 0 }
-        return rsaSignPss(&k.n[0], k.nLen, &k.d[0], k.dLen, alg, &hash[0], hl, &salt[0], sig)
+        return rsaSignPss(&k.n[0], k.nLen, &k.d[0], k.dLen, alg, hash, hl, &salt[0], sig)
     }
     local size: usize = k.keyType == KEY_EC_P384 ? 48 : 32
     local curve = k.keyType == KEY_EC_P384 ? ECDSA_P384 : ECDSA_P256
@@ -119,7 +140,7 @@ export fn signWith(k: *PrivKey, scheme: usize, msg: *u8, mlen: usize, sig: *u8) 
     local s: [u8; 48] = [0; 48]
     for tries in 0..16 {
         if !sysRandom(&nonce[0], size) { return 0 }
-        if ecdsaSign(curve, &k.d[0], &hash[0], hl, &nonce[0], &r[0], &s[0]) {
+        if ecdsaSign(curve, &k.d[0], hash, hl, &nonce[0], &r[0], &s[0]) {
             local body: [u8; 112] = [0; 112]
             local e = derInt(&r[0], size, &body[0], 0)
             e = derInt(&s[0], size, &body[0], e)
@@ -132,11 +153,11 @@ export fn signWith(k: *PrivKey, scheme: usize, msg: *u8, mlen: usize, sig: *u8) 
     return 0
 }
 
-/// The TLS 1.3 CertificateVerify input (RFC 8446 section 4.4.3): 64 spaces, the context string, a zero byte, then
-/// the transcript hash. Returns its length.
-export fn verifyContent13(hash: *u8, hl: usize, out: *u8) -> usize {
+/// The TLS 1.3 CertificateVerify input (RFC 8446 section 4.4.3): 64 spaces, the context string of the side that signs, a zero
+/// byte, then the transcript hash. Returns its length.
+export fn verifyContent13(server: bool, hash: *u8, hl: usize, out: *u8) -> usize {
     for i in 0..64 { out[i] = 0x20 }
-    copyBytes(&out[64], "TLS 1.3, server CertificateVerify", 33)
+    copyBytes(&out[64], server ? "TLS 1.3, server CertificateVerify" : "TLS 1.3, client CertificateVerify", 33)
     out[97] = 0
     copyBytes(&out[98], hash, hl)
     return 98 + hl
