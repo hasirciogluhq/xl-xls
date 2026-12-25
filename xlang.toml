@@ -1,0 +1,6 @@
+[package]
+name = "github.com/hasirciogluhq/xl-xls"
+description = "TLS 1.2 and 1.3 and certificate validation, in user space and in a kernel"
+root = "src"
+
+[dependencies]
