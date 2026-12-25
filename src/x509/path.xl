@@ -1,0 +1,204 @@
+// xl-xls/x509/path: whether a certificate is trusted (RFC 5280 section 6, https://www.rfc-editor.org/rfc/rfc5280#section-6). The peer
+// sends its own certificate first and any others in any order (RFC 8446 section 4.4.2); `verifyPath` looks for a way from the first to
+// a trust anchor through them, as RFC 4158 describes, and takes the first one on which every certificate
+//   - is valid now, and has no critical extension this code does not know;
+//   - is signed with the key of the next, whose name is its issuer;
+//   - after the first: is a CA, may sign certificates, and has no more CAs below it than its pathLenConstraint allows;
+//   - allows the purpose (extendedKeyUsage; for a CA it limits what is below it);
+//   - has only names that the nameConstraints of all above it allow.
+// A trust anchor is a name and a key: that it is in the store is what makes it trusted, not its own signature. Its dates and limits
+// count all the same.
+// Not checked: revocation (OCSP, CRL).
+from "std/collections/vec" import Vec
+from "der" import Der, Value, der, part
+from "cert" import Cert, validAt, signedBy, sameName, NAME_DNS, NAME_IP, NAME_DIRECTORY, USAGE_SIGN, USAGE_CERT_SIGN, SIG_NONE
+from "roots" import RootStore
+
+export define TRUST_OK = 0
+export define TRUST_NO_ROOTS = 1
+export define TRUST_BAD_HOST = 2
+export define TRUST_EXPIRED = 3
+export define TRUST_UNKNOWN_ISSUER = 4
+export define TRUST_BAD_SIGNATURE = 5
+export define TRUST_NOT_CA = 6
+export define TRUST_EMPTY_CHAIN = 7
+export define TRUST_PURPOSE = 8           // the certificate is not for this use (keyUsage, extendedKeyUsage)
+export define TRUST_NAME_CONSTRAINT = 9   // a CA above it does not allow one of its names
+export define TRUST_CRITICAL = 10         // a critical extension that is not known
+export define TRUST_MALFORMED = 11        // not a certificate
+
+export define FOR_SERVERS = 1             // the certificate of a server, checked by a client
+export define FOR_CLIENTS = 2
+
+/// The certificates between the first and the trust anchor, at most.
+define MAX_CAS = 6
+/// The signatures one call checks, at most: certificates made to have many ways between them cost no more than this.
+define MAX_CHECKS = 64
+
+struct Search {
+    certs: *Cert
+    count: usize
+    roots: *RootStore
+    purpose: i32
+    now: i64
+    path: [*Cert; 8]
+    checks: i32
+    why: i32                 // what stopped the way that came furthest
+}
+
+// ---- name constraints (RFC 5280 section 4.2.1.10) -----------------------------------------------------------------
+
+/// Whether the DNS name `name` is `base` or below it. A `base` that starts with a dot holds only what is below it; an empty one, all.
+fn dnsWithin(name: str, base: str) -> bool {
+    if base.len == 0 { return true }
+    if name.len < base.len { return false }
+    local at = (name.len - base.len) as usize
+    if !sameName(part(name, at, base.len as usize), base) { return false }
+    return at == 0 || base.ptr[0] == b'.' || name.ptr[at - 1] == b'.'
+}
+
+/// Whether the constraint `base` applies to the name `v`; both have the same kind. `exclude`: also when only some of the names a
+/// wildcard stands for are within `base`, or when it cannot be told.
+fn within(v: *Value, base: *Value, exclude: bool) -> bool {
+    if v.tag == NAME_DNS {
+        if dnsWithin(v.body, base.body) { return true }
+        if !exclude || v.body.len < 3 || v.body.ptr[0] != b'*' || base.body.len < v.body.len - 1 { return false }
+        local tail = v.body.len as usize - 1
+        return sameName(part(base.body, base.body.len as usize - tail, tail), part(v.body, 1, tail))
+    }
+    if v.tag == NAME_IP {
+        // an address and a mask, twice the length of an address
+        local n = v.body.len as usize
+        if base.body.len as usize != 2 * n { return false }
+        for i in 0..n { if ((v.body.ptr[i] ^ base.body.ptr[i]) & base.body.ptr[n + i]) != 0 { return false } }
+        return true
+    }
+    if v.tag == NAME_DIRECTORY {
+        // The first parts of the name are those of the base. They are compared as bytes, so a name that is written differently is not
+        // seen as within: right for a permitted subtree, while an excluded one takes every name.
+        if exclude { return true }
+        local a = der(v.body)
+        local b = der(base.body)
+        local name = a.any().body
+        local want = b.any().body
+        return !a.bad && !b.bad && name.len >= want.len && part(name, 0, want.len as usize) == want
+    }
+    return exclude
+}
+
+/// Whether the GeneralName `v` passes the constraints of the CA `ca`.
+fn nameAllowed(v: *Value, ca: *Cert) -> bool {
+    local limited = false
+    local inside = false
+    for round in 0..2 {
+        local list = der(round == 0 ? ca.excluded : ca.permitted)
+        while list.peek() != 0 {
+            // GeneralSubtree ::= SEQUENCE { base GeneralName, minimum [0] DEFAULT 0, maximum [1] }; the last two are never used
+            local tree = list.enter(0x30)
+            local base = tree.any()
+            if !tree.done() { return false }
+            if base.tag != v.tag { continue }
+            if round == 0 {
+                if within(v, &base, true) { return false }
+            } else {
+                limited = true
+                if within(v, &base, false) { inside = true }
+            }
+        }
+        if list.bad { return false }
+    }
+    return !limited || inside
+}
+
+/// Whether every name of `c` passes the constraints of `ca`: its subject and all of subjectAltName.
+fn namesAllowed(c: *Cert, ca: *Cert) -> bool {
+    if ca.permitted.len == 0 && ca.excluded.len == 0 { return true }
+    local subject = Value { tag: NAME_DIRECTORY, body: c.subject, whole: c.subject }
+    // an empty subject is no name
+    if c.subject.len > 2 && !nameAllowed(&subject, ca) { return false }
+    local list = der(c.names)
+    while list.peek() != 0 {
+        local v = list.any()
+        if !nameAllowed(&v, ca) { return false }
+    }
+    return !list.bad
+}
+
+// ---- the search --------------------------------------------------------------------------------------------------
+
+fn allowsPurpose(c: *Cert, purpose: i32) -> bool {
+    return c.anyPurpose || (purpose == FOR_SERVERS ? c.forServers : c.forClients)
+}
+
+/// Why `ca` may not stand above the `below` certificates of the path, or TRUST_OK. All but its signature on the last of them.
+fn refusal(s: *Search, ca: *Cert, below: usize) -> i32 {
+    if !validAt(ca, s.now) { return TRUST_EXPIRED }
+    if ca.keyUsage >= 0 && (ca.keyUsage & USAGE_CERT_SIGN) == 0 { return TRUST_NOT_CA }
+    if !allowsPurpose(ca, s.purpose) { return TRUST_PURPOSE }
+    if ca.pathLen >= 0 {
+        // CAs that sign for themselves under a new key do not count (section 4.2.1.9)
+        local cas = 0
+        for i in 1 as usize..below { if s.path[i].issuer != s.path[i].subject { cas++ } }
+        if cas > ca.pathLen { return TRUST_NOT_CA }
+    }
+    for i in 0 as usize..below { if !namesAllowed(s.path[i], ca) { return TRUST_NAME_CONSTRAINT } }
+    return TRUST_OK
+}
+
+/// Looks for a way from the last of the `n` certificates of the path to a trust anchor.
+fn climb(s: *Search, n: usize) -> bool {
+    local last = s.path[n - 1]
+    for root in s.roots.certs {
+        if root.subject != last.issuer { continue }
+        // The certificate itself is in the store; any other anchor must be a CA. Old roots have no basicConstraints.
+        local own = n == 1 && root.der == last.der
+        local why: i32 = TRUST_OK
+        if !own { why = root.basic && !root.ca ? TRUST_NOT_CA : refusal(s, root, n) }
+        if why == TRUST_OK && signs(s, last, root) { return true }
+        if why != TRUST_OK { s.why = why }
+    }
+    if n > MAX_CAS { return false }
+    for i in 1..s.count {
+        local ca = &s.certs[i]
+        if ca.subject != last.issuer { continue }
+        local used = false
+        for k in 0..n { if s.path[k].subject == ca.subject && s.path[k].key == ca.key { used = true } }
+        if used { continue }
+        local why: i32 = ca.unknownCritical ? TRUST_CRITICAL : !ca.ca ? TRUST_NOT_CA : refusal(s, ca, n)
+        if why != TRUST_OK {
+            s.why = why
+            continue
+        }
+        if !signs(s, last, ca) { continue }
+        s.path[n] = ca
+        if climb(s, n + 1) { return true }
+    }
+    return false
+}
+
+/// Whether `ca` signed `c`, as long as there are checks left.
+fn signs(s: *Search, c: *Cert, ca: *Cert) -> bool {
+    if s.checks == MAX_CHECKS { return false }
+    s.checks++
+    if signedBy(c, ca) { return true }
+    // An unknown algorithm is no wrong signature: the certificate has no known issuer.
+    if c.sigAlg != SIG_NONE { s.why = TRUST_BAD_SIGNATURE }
+    return false
+}
+
+/// Whether `certs[0]` is trusted at `now` (seconds since 1970-01-01 UTC) for `purpose` (FOR_SERVERS, FOR_CLIENTS), with the other
+/// `count - 1` certificates as help. A TRUST_* code. The names of the first certificate are not compared with anything here.
+export fn verifyPath(certs: *Cert, count: usize, roots: *RootStore, purpose: i32, now: i64) -> i32 {
+    if count == 0 { return TRUST_EMPTY_CHAIN }
+    if roots.certs.isEmpty() { return TRUST_NO_ROOTS }
+    local leaf = &certs[0]
+    if !validAt(leaf, now) { return TRUST_EXPIRED }
+    if leaf.unknownCritical { return TRUST_CRITICAL }
+    // TLS signs with this key, which keyUsage must allow when it is there (RFC 8446 section 4.4.2.2, RFC 8422 section 3)
+    if leaf.keyUsage >= 0 && (leaf.keyUsage & USAGE_SIGN) == 0 { return TRUST_PURPOSE }
+    if !allowsPurpose(leaf, purpose) { return TRUST_PURPOSE }
+    local s = Search { certs: certs, count: count, roots: roots, purpose: purpose, now: now, path: [nil; 8], checks: 0,
+        why: TRUST_UNKNOWN_ISSUER }
+    s.path[0] = leaf
+    return climb(&s, 1) ? TRUST_OK : s.why
+}

@@ -1,0 +1,194 @@
+// Which certificates are trusted (src/x509). The certificates come from x509/make.sh; every check runs at 2026-01-01 unless it says
+// otherwise. What must be refused matters most here: each case has a neighbor that differs in one thing and is accepted.
+from "std" import String, Vec
+from "std/str" import fromParts
+from "std/encoding/pem" import pemNext
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect, expectEq
+from "github.com/hasirciogluhq/xl-xls/x509/cert" import Cert, parse, hasDnsName, hasIp, KEY_NONE
+from "github.com/hasirciogluhq/xl-xls/x509/roots" import RootStore
+from "github.com/hasirciogluhq/xl-xls/x509/path" import verifyPath, FOR_SERVERS, FOR_CLIENTS, TRUST_OK, TRUST_NO_ROOTS, TRUST_EXPIRED
+from "github.com/hasirciogluhq/xl-xls/x509/path" import TRUST_UNKNOWN_ISSUER, TRUST_BAD_SIGNATURE, TRUST_NOT_CA, TRUST_EMPTY_CHAIN
+from "github.com/hasirciogluhq/xl-xls/x509/path" import TRUST_PURPOSE, TRUST_NAME_CONSTRAINT, TRUST_CRITICAL
+import * from "x509/fixture"
+
+define NOW = 1767225600
+
+/// The certificates of a PEM text in order, as a peer would send them.
+class Chain {
+    texts: Vec<String>
+    certs: Vec<Cert>
+
+    fn init(self, pem: str) {
+        self.texts = Vec<String>()
+        self.certs = Vec<Cert>()
+        local at: usize = 0
+        local der: [u8; 4096] = [0; 4096]
+        while true {
+            local n = pemNext(pem.ptr, pem.len as usize, &at, "CERTIFICATE", &der[0], 4096)
+            if n == 0 { break }
+            local text = String(fromParts(&der[0], n))
+            local c: Cert = Cert { }
+            parse(&c, text.asStr())
+            self.texts.push(text)
+            self.certs.push(c)
+        }
+    }
+}
+
+fn join(a: str, b: str, c: str, d: str) -> String {
+    local s = String(a)
+    s.append(b)
+    s.append(c)
+    s.append(d)
+    return s
+}
+
+/// The verdict on the certificates `sent`, the first one being the peer's, with `anchors` as the trusted ones.
+fn verdict(sent: *String, anchors: str, purpose: i32, now: i64) -> i32 {
+    local roots = RootStore()
+    roots.addPem(anchors)
+    local chain = Chain(sent.asStr())
+    return verifyPath(chain.certs.get(0), chain.certs.length(), &roots, purpose, now)
+}
+
+fn is(t: *T, want: i32, anchors: str, a: str) { is(t, want, anchors, a, "", "", "") }
+fn is(t: *T, want: i32, anchors: str, a: str, b: str) { is(t, want, anchors, a, b, "", "") }
+fn is(t: *T, want: i32, anchors: str, a: str, b: str, c: str) { is(t, want, anchors, a, b, c, "") }
+fn is(t: *T, want: i32, anchors: str, a: str, b: str, c: str, d: str) {
+    local sent = join(a, b, c, d)
+    expectEq(t, verdict(&sent, anchors, FOR_SERVERS, NOW) as i64, want as i64)
+}
+
+fn chains(t: *T) {
+    is(t, TRUST_OK, root, leaf, low, mid)
+    is(t, TRUST_OK, root, leaf, low, mid, root)
+    is(t, TRUST_OK, root, leaf, mid, low)                       // any order
+    is(t, TRUST_OK, root, leaf, other, mid, low)                // one that has nothing to do with it
+    is(t, TRUST_OK, root, leaf, low, low, mid)
+    is(t, TRUST_OK, mid, leaf, low)                             // an anchor need not be self-signed
+    is(t, TRUST_OK, other, leaf, low, midCross)                 // the same CA under another root
+    is(t, TRUST_OK, other, leaf, low, mid, midCross)            // the first way ends at an unknown root
+    is(t, TRUST_OK, own, own)
+    is(t, TRUST_UNKNOWN_ISSUER, root, leaf, mid)
+    is(t, TRUST_UNKNOWN_ISSUER, root, leaf)
+    is(t, TRUST_UNKNOWN_ISSUER, other, leaf, low, mid, root)    // a root the peer sends is not trusted
+    is(t, TRUST_UNKNOWN_ISSUER, root, own)
+    is(t, TRUST_UNKNOWN_ISSUER, own, wild)                      // a trusted leaf is trusted for itself only
+    is(t, TRUST_NO_ROOTS, "", leaf, low, mid)
+    is(t, TRUST_UNKNOWN_ISSUER, root, leafLoop, loopB, loopA, loopA2)
+    is(t, TRUST_OK, loopA, leafLoop, loopB, loopA2)
+    local roots = RootStore()
+    expectEq(t, verifyPath(nil, 0, &roots, FOR_SERVERS, NOW) as i64, TRUST_EMPTY_CHAIN)
+}
+
+fn algorithms(t: *T) {
+    is(t, TRUST_OK, rootRsa, leafRsa)
+    is(t, TRUST_OK, rootRsa, leafPss)
+    is(t, TRUST_OK, root384, leaf384)
+    is(t, TRUST_OK, root521, leaf521)
+    is(t, TRUST_OK, rootEd, leafEd)
+    is(t, TRUST_UNKNOWN_ISSUER, rootRsa, leafSha1)
+    // a key of 1024 bits signs nothing
+    is(t, TRUST_BAD_SIGNATURE, rootWeak, leafWeak)
+}
+
+fn authorities(t: *T) {
+    is(t, TRUST_OK, root, leafFlat, flat)
+    is(t, TRUST_NOT_CA, root, leafUnderFlat, underFlat, flat)   // pathLenConstraint
+    is(t, TRUST_NOT_CA, root, leafNotCa, notCa)
+    is(t, TRUST_NOT_CA, notCa, leafNotCa)                       // not as an anchor either
+    is(t, TRUST_NOT_CA, root, leafNoSign, noSign)
+    is(t, TRUST_PURPOSE, root, leafMailCa, mailCa)
+    is(t, TRUST_EXPIRED, root, leafOldCa, oldCa)
+}
+
+fn leaves(t: *T) {
+    is(t, TRUST_OK, root, wild)
+    is(t, TRUST_OK, root, unknown)
+    is(t, TRUST_CRITICAL, root, critical)
+    is(t, TRUST_OK, root, anyUse)
+    is(t, TRUST_PURPOSE, root, client)
+    is(t, TRUST_PURPOSE, root, agree)
+    is(t, TRUST_EXPIRED, root, expired)
+    is(t, TRUST_EXPIRED, root, future)
+    local sent = String(client)
+    expectEq(t, verdict(&sent, root, FOR_CLIENTS, NOW) as i64, TRUST_OK)
+    sent = join(leaf, low, mid, "")
+    expectEq(t, verdict(&sent, root, FOR_CLIENTS, NOW) as i64, TRUST_PURPOSE)
+    // 2025-01-01T00:00:00Z to 2045-01-01T00:00:00Z, both ends included
+    expectEq(t, verdict(&sent, root, FOR_SERVERS, 1735689600) as i64, TRUST_OK)
+    expectEq(t, verdict(&sent, root, FOR_SERVERS, 1735689599) as i64, TRUST_EXPIRED)
+    expectEq(t, verdict(&sent, root, FOR_SERVERS, 2366841600) as i64, TRUST_OK)
+    expectEq(t, verdict(&sent, root, FOR_SERVERS, 2366841601) as i64, TRUST_EXPIRED)
+}
+
+fn constraints(t: *T) {
+    is(t, TRUST_OK, root, inside, limited)
+    is(t, TRUST_NAME_CONSTRAINT, root, outside, limited)
+    is(t, TRUST_NAME_CONSTRAINT, root, lookalike, limited)
+    is(t, TRUST_NAME_CONSTRAINT, root, secret, limited)
+    is(t, TRUST_NAME_CONSTRAINT, root, wideWild, limited)       // it also stands for secret.example.com
+    is(t, TRUST_NAME_CONSTRAINT, root, outsideIp, limited)
+    is(t, TRUST_NAME_CONSTRAINT, root, outsideIp6, limited)
+    is(t, TRUST_NAME_CONSTRAINT, root, deepOutside, belowLimited, limited)
+    is(t, TRUST_NAME_CONSTRAINT, limited, outside)              // those of an anchor count too
+    is(t, TRUST_OK, root, dirGood, dirCa)
+    is(t, TRUST_NAME_CONSTRAINT, root, dirBad, dirCa)
+}
+
+fn names(t: *T) {
+    local chain = Chain(join(leaf, wild, "", "").asStr())
+    local one = chain.certs.get(0)
+    local star = chain.certs.get(1)
+    expect(t, hasDnsName(one, "www.example.com") && hasDnsName(one, "WWW.Example.COM"), "the name in any case")
+    expect(t, hasDnsName(one, "www.example.com."), "a final dot")
+    expect(t, !hasDnsName(one, "example.com") && !hasDnsName(one, "www.example.com.evil") && !hasDnsName(one, "ww.example.com"), "others")
+    expect(t, !hasDnsName(one, "") && !hasDnsName(one, "."), "no name")
+    expect(t, hasDnsName(star, "a.example.com") && hasDnsName(star, "*.example.com"), "one label")
+    expect(t, !hasDnsName(star, "example.com") && !hasDnsName(star, ".example.com") && !hasDnsName(star, "a.b.example.com"), "not more, not none")
+    expect(t, hasIp(one, "\xc0\x00\x02\x01") && !hasIp(one, "\xc0\x00\x02\x02"), "IPv4")
+    expect(t, hasIp(one, "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"), "IPv6")
+    expect(t, !hasDnsName(one, "192.0.2.1"), "an address is no DNS name")
+}
+
+/// Damaged input: no cut of a certificate parses, and no changed byte leaves one trusted.
+fn damage(t: *T) {
+    local roots = RootStore()
+    roots.addPem(root)
+    local chain = Chain(wild)
+    local good: *String = chain.texts.get(0)
+    local n = good.length()
+    local c: Cert = Cert { }
+    local cut = 0
+    for i in 0..n {
+        // a copy of exactly that length, so that reading past it is reading past a heap block
+        local text = String(fromParts(good.ptr, i))
+        if parse(&c, text.asStr()) { cut++ }
+    }
+    expectEq(t, cut, 0)
+    local longer = good.clone()
+    longer.push(0)
+    expect(t, !parse(&c, longer.asStr()), "a byte after the end")
+    local trusted = 0
+    for i in 0..n {
+        for bit in 0 as usize..2 {
+            local text = good.clone()
+            text.ptr[i] ^= bit == 0 ? 1 : 0x80
+            if parse(&c, text.asStr()) && verifyPath(&c, 1, &roots, FOR_SERVERS, NOW) == TRUST_OK { trusted++ }
+        }
+    }
+    expectEq(t, trusted, 0)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "ways to an anchor", chains)
+    test(&s, "algorithms", algorithms)
+    test(&s, "limits of a CA", authorities)
+    test(&s, "limits of a leaf", leaves)
+    test(&s, "name constraints", constraints)
+    test(&s, "names", names)
+    test(&s, "damaged certificates", damage)
+    return suiteRun(&s)
+}

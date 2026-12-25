@@ -1,0 +1,379 @@
+// xl-xls/x509/cert: X.509 version 3 certificates (RFC 5280, https://www.rfc-editor.org/rfc/rfc5280) and signatures made with their
+// keys. `parse` reads what validation needs and copies nothing: a `Cert` holds views into its DER, which must outlive it. `path` decides
+// whether a certificate is trusted.
+//   keys        RSA (RFC 3279 section 2.3.1) of 2048 to 4096 bits; ECDSA on P-256, P-384 and P-521 (RFC 5480); Ed25519 (RFC 8410)
+//   signatures  RSASSA-PKCS1-v1_5 and RSASSA-PSS with SHA-256, SHA-384 and SHA-512 (RFC 4055), ECDSA with the same hashes (RFC 5758),
+//               Ed25519. Not SHA-1 or MD5: a certificate signed with them has no known signature and is trusted by nobody.
+from "std/str" import endsWith
+from "std/str/chars" import toLower
+from "std/crypto/hash/digest" import digest, digestLen, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512
+from "std/crypto/sig/rsa" import rsaVerifyPkcs1, rsaVerifyPss
+from "std/crypto/sig/ecdsa" import ecdsaVerify, ECDSA_P256, ECDSA_P384, ECDSA_P521
+from "std/crypto/sig/ed25519" import ed25519Verify
+from "der" import Der, Value, der, part, BOOLEAN, INTEGER, OCTET_STRING, OID, BIT_STRING, UTC_TIME, GENERALIZED_TIME, SEQUENCE
+
+export define KEY_NONE = 0
+export define KEY_RSA = 1
+export define KEY_EC_P256 = 2
+export define KEY_EC_P384 = 3
+export define KEY_EC_P521 = 4
+export define KEY_ED25519 = 5
+
+export define SIG_NONE = 0
+export define SIG_RSA_PKCS1_SHA256 = 1
+export define SIG_RSA_PKCS1_SHA384 = 2
+export define SIG_RSA_PKCS1_SHA512 = 3
+export define SIG_ECDSA_SHA256 = 4
+export define SIG_ECDSA_SHA384 = 5
+export define SIG_ECDSA_SHA512 = 6
+export define SIG_RSA_PSS_SHA256 = 7
+export define SIG_RSA_PSS_SHA384 = 8
+export define SIG_RSA_PSS_SHA512 = 9
+export define SIG_ED25519 = 10
+
+/// The shortest RSA key that is accepted, in bytes: 2048 bits (NIST SP 800-131A Rev. 2; the CA/Browser Forum's Baseline Requirements,
+/// section 6.1.5).
+export define RSA_MIN_BYTES = 256
+
+/// The tags of the GeneralName choices that validation compares (RFC 5280 section 4.2.1.6).
+export const NAME_DNS: u8 = 0x82
+export const NAME_DIRECTORY: u8 = 0xa4
+export const NAME_IP: u8 = 0x87
+
+export struct Cert {
+    der: str
+    tbs: str                 // the whole TBSCertificate: what the signature covers
+    sigAlg: i32              // SIG_*
+    sig: str
+    issuer: str              // whole Name values
+    subject: str
+    notBefore: i64           // seconds since 1970-01-01 UTC
+    notAfter: i64
+    keyType: i32             // KEY_*
+    key: str                 // EC: 04 || X || Y; Ed25519: the 32 bytes; RSA: the modulus without leading zeros
+    rsaE: str
+    ca: bool                 // basicConstraints with cA
+    basic: bool              // basicConstraints is present
+    pathLen: i32             // -1 when absent
+    keyUsage: i32            // the first byte of the KeyUsage bits (USAGE_*), -1 when absent
+    anyPurpose: bool         // no extendedKeyUsage, or one with anyExtendedKeyUsage
+    forServers: bool         // id-kp-serverAuth
+    forClients: bool         // id-kp-clientAuth
+    names: str               // the GeneralNames of subjectAltName
+    permitted: str           // the GeneralSubtrees of nameConstraints
+    excluded: str
+    unknownCritical: bool    // a critical extension that is not one of the above
+}
+
+export const USAGE_SIGN: i32 = 0x80        // digitalSignature
+export const USAGE_CERT_SIGN: i32 = 0x04   // keyCertSign
+
+// ---- time --------------------------------------------------------------------------------------------------------
+
+/// Days from 1970-01-01 to a date of the Gregorian calendar (https://howardhinnant.github.io/date_algorithms.html#days_from_civil).
+fn daysFromCivil(year: i64, month: i64, day: i64) -> i64 {
+    local y = month <= 2 ? year - 1 : year
+    local era = y / 400
+    local yoe = y - era * 400
+    local doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// A UTCTime `YYMMDDHHMMSSZ` or a GeneralizedTime `YYYYMMDDHHMMSSZ`, the only forms RFC 5280 section 4.1.2.5 allows; -1 when malformed.
+fn time(v: *Value) -> i64 {
+    local s = v.body
+    local long = v.tag == GENERALIZED_TIME
+    if (!long && v.tag != UTC_TIME) || s.len != (long ? 15 : 13) || s.ptr[s.len as usize - 1] != b'Z' { return -1 }
+    local f: [i64; 7] = [0; 7]
+    local pairs: usize = long ? 7 : 6
+    for i in 0..pairs {
+        local a = s.ptr[2 * i]
+        local b = s.ptr[2 * i + 1]
+        if a < b'0' || a > b'9' || b < b'0' || b > b'9' { return -1 }
+        f[i + 7 - pairs] = ((a - b'0') as i64) * 10 + (b - b'0') as i64
+    }
+    local year = long ? f[0] * 100 + f[1] : f[1] + (f[1] >= 50 ? 1900 : 2000)
+    if f[2] < 1 || f[2] > 12 || f[3] < 1 || f[3] > 31 || f[4] > 23 || f[5] > 59 || f[6] > 59 { return -1 }
+    local seconds = daysFromCivil(year, f[2], f[3]) * 86400 + f[4] * 3600 + f[5] * 60 + f[6]
+    return seconds < 0 ? 0 : seconds
+}
+
+// ---- parsing -----------------------------------------------------------------------------------------------------
+
+/// The SIG_* of an AlgorithmIdentifier.
+fn signatureAlg(id: str) -> i32 {
+    local d = der(id)
+    local oid = d.take(OID)
+    switch {
+        case oid == "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b" { return SIG_RSA_PKCS1_SHA256 }
+        case oid == "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c" { return SIG_RSA_PKCS1_SHA384 }
+        case oid == "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d" { return SIG_RSA_PKCS1_SHA512 }
+        case oid == "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a" { return pssAlg(&d) }
+        case oid == "\x2a\x86\x48\xce\x3d\x04\x03\x02" { return SIG_ECDSA_SHA256 }
+        case oid == "\x2a\x86\x48\xce\x3d\x04\x03\x03" { return SIG_ECDSA_SHA384 }
+        case oid == "\x2a\x86\x48\xce\x3d\x04\x03\x04" { return SIG_ECDSA_SHA512 }
+        case oid == "\x2b\x65\x70" { return SIG_ED25519 }
+        default { return SIG_NONE }
+    }
+}
+
+/// The digest of an AlgorithmIdentifier of a hash function; 0 for any but SHA-256, SHA-384 and SHA-512.
+fn hashAlg(d: *Der) -> i32 {
+    local id = d.enter(SEQUENCE)
+    local oid = id.take(OID)
+    if oid.len != 9 || part(oid, 0, 8) != "\x60\x86\x48\x01\x65\x03\x04\x02" { return 0 }
+    return oid.ptr[8] == 1 ? DIGEST_SHA256 : oid.ptr[8] == 2 ? DIGEST_SHA384 : oid.ptr[8] == 3 ? DIGEST_SHA512 : 0
+}
+
+/// RSASSA-PSS-params (RFC 4055 section 3.1): only MGF1 with the hash of the message and a salt of the length of that hash.
+fn pssAlg(d: *Der) -> i32 {
+    local p = d.enter(SEQUENCE)
+    local hashField = p.enter(0xa0)
+    local h = hashAlg(&hashField)
+    local maskField = p.enter(0xa1)
+    local mask = maskField.enter(SEQUENCE)
+    local mgf1 = mask.take(OID) == "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08"
+    local maskHash = hashAlg(&mask)
+    local saltField = p.enter(0xa2)
+    local salt = saltField.unsigned()
+    if !p.done() || !d.done() || h == 0 || !mgf1 || maskHash != h { return SIG_NONE }
+    if salt.len != 1 || salt.ptr[0] as usize != digestLen(h) { return SIG_NONE }
+    return h == DIGEST_SHA256 ? SIG_RSA_PSS_SHA256 : h == DIGEST_SHA384 ? SIG_RSA_PSS_SHA384 : SIG_RSA_PSS_SHA512
+}
+
+/// SubjectPublicKeyInfo. A key of an unknown kind is no error: `keyType` stays KEY_NONE.
+fn publicKey(c: *Cert, info: *Der) {
+    local alg = info.enter(SEQUENCE)
+    local key = info.bits()
+    local oid = alg.take(OID)
+    if info.bad || alg.bad { return }
+    if oid == "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01" {
+        local outer = der(key)
+        local pair = outer.enter(SEQUENCE)
+        local n = pair.unsigned()
+        local e = pair.unsigned()
+        if !pair.done() || !outer.done() {
+            info.bad = true
+            return
+        }
+        if n.len as usize < RSA_MIN_BYTES || n.len > 512 { return }
+        c.key = n
+        c.rsaE = e
+        c.keyType = KEY_RSA
+    } else if oid == "\x2a\x86\x48\xce\x3d\x02\x01" {
+        // uncompressed points only (RFC 5480 section 2.2 leaves the compressed form optional)
+        local curve = alg.take(OID)
+        if key.len == 0 || key.ptr[0] != 4 { return }
+        if curve == "\x2a\x86\x48\xce\x3d\x03\x01\x07" && key.len == 65 { c.keyType = KEY_EC_P256 }
+        if curve == "\x2b\x81\x04\x00\x22" && key.len == 97 { c.keyType = KEY_EC_P384 }
+        if curve == "\x2b\x81\x04\x00\x23" && key.len == 133 { c.keyType = KEY_EC_P521 }
+        c.key = key
+    } else if oid == "\x2b\x65\x70" && key.len == 32 {
+        c.keyType = KEY_ED25519
+        c.key = key
+    }
+}
+
+/// extendedKeyUsage (RFC 5280 section 4.2.1.12).
+fn purposes(c: *Cert, d: *Der) {
+    local list = d.enter(SEQUENCE)
+    c.anyPurpose = false
+    while !list.bad && list.peek() != 0 {
+        local id = list.take(OID)
+        if id == "\x55\x1d\x25\x00" { c.anyPurpose = true }
+        if id == "\x2b\x06\x01\x05\x05\x07\x03\x01" { c.forServers = true }
+        if id == "\x2b\x06\x01\x05\x05\x07\x03\x02" { c.forClients = true }
+    }
+    if list.bad { d.bad = true }
+}
+
+/// The extensions; false when one is malformed or comes twice (RFC 5280 section 4.2).
+fn extensions(c: *Cert, list: *Der) -> bool {
+    local seen: u64 = 0
+    while !list.bad && list.peek() != 0 {
+        local ext = list.enter(SEQUENCE)
+        local oid = ext.take(OID)
+        local critical = ext.optional(BOOLEAN)
+        local isCritical = critical.len == 1 && critical.ptr[0] != 0
+        local d = der(ext.take(OCTET_STRING))
+        if !ext.done() { return false }
+        // id-ce 2.5.29.N
+        local which: u8 = oid.len == 3 && oid.ptr[0] == 0x55 && oid.ptr[1] == 0x1d && oid.ptr[2] < 64 ? oid.ptr[2] : 0
+        if which != 0 {
+            local bit: u64 = 1 << (which as u64)
+            if (seen & bit) != 0 { return false }
+            seen |= bit
+        }
+        switch which {
+            case 15 {
+                local bits = d.take(BIT_STRING)
+                if bits.len < 2 { return false }
+                c.keyUsage = bits.ptr[1] as i32
+            }
+            case 17 { c.names = d.take(SEQUENCE) }
+            case 19 {
+                local basic = d.enter(SEQUENCE)
+                local ca = basic.optional(BOOLEAN)
+                c.basic = true
+                c.ca = ca.len == 1 && ca.ptr[0] != 0
+                if basic.peek() == INTEGER {
+                    local n = basic.unsigned()
+                    c.pathLen = n.len == 1 && n.ptr[0] < 128 ? n.ptr[0] as i32 : 127
+                }
+                if !basic.done() { return false }
+            }
+            case 30 {
+                local limits = d.enter(SEQUENCE)
+                c.permitted = limits.optional(0xa0)
+                c.excluded = limits.optional(0xa1)
+                if !limits.done() { return false }
+            }
+            case 32 { d.any() }             // certificatePolicies: every policy is acceptable (section 6.1.1 c)
+            case 37 { purposes(c, &d) }
+            default {
+                if isCritical { c.unknownCritical = true }
+                continue
+            }
+        }
+        if !d.done() { return false }
+    }
+    return !list.bad
+}
+
+/// Parses the one certificate in `text`; false when it is malformed.
+export fn parse(c: *Cert, text: str) -> bool {
+    *c = Cert { }
+    c.der = text
+    c.pathLen = -1
+    c.keyUsage = -1
+    c.anyPurpose = true
+    local whole = der(text)
+    local cert = whole.enter(SEQUENCE)
+    local tbs = cert.any()
+    local alg = cert.any()
+    c.sig = cert.bits()
+    if !cert.done() || !whole.done() || tbs.tag != SEQUENCE || alg.tag != SEQUENCE { return false }
+    c.tbs = tbs.whole
+    c.sigAlg = signatureAlg(alg.body)
+
+    local d = der(tbs.body)
+    d.optional(0xa0)                         // version
+    d.take(INTEGER)                          // serialNumber
+    // The algorithm stands in the signed part too and must be the same (RFC 5280 section 4.1.1.2).
+    if d.any().whole != alg.whole { return false }
+    local issuer = d.any()
+    local validity = d.enter(SEQUENCE)
+    local start = validity.any()
+    local end = validity.any()
+    local subject = d.any()
+    local info = d.enter(SEQUENCE)
+    if d.bad || !validity.done() || issuer.tag != SEQUENCE || subject.tag != SEQUENCE { return false }
+    c.issuer = issuer.whole
+    c.subject = subject.whole
+    c.notBefore = time(&start)
+    c.notAfter = time(&end)
+    if c.notBefore < 0 || c.notAfter < 0 { return false }
+    publicKey(c, &info)
+    if !info.done() { return false }
+    d.optional(0x81)                         // issuerUniqueID
+    d.optional(0x82)                         // subjectUniqueID
+    if d.peek() == 0xa3 {
+        local field = d.enter(0xa3)
+        local list = field.enter(SEQUENCE)
+        if !extensions(c, &list) || !field.done() { return false }
+    }
+    return d.done()
+}
+
+export fn validAt(c: *Cert, now: i64) -> bool { return now >= c.notBefore && now <= c.notAfter }
+
+// ---- signatures --------------------------------------------------------------------------------------------------
+
+/// Writes the big-endian number `n` right-aligned into `out[0..size]`; false when it is longer.
+fn fixed(n: str, out: *u8, size: usize) -> bool {
+    local len = n.len as usize
+    if len == 0 || len > size { return false }
+    for i in 0..size { out[i] = i < size - len ? 0 : n.ptr[i - (size - len)] }
+    return true
+}
+
+/// Whether `sig` is the signature of `msg` under the key of `c` with the algorithm `alg` (SIG_*).
+export fn verifySignature(c: *Cert, alg: i32, msg: str, sig: str) -> bool {
+    if alg == SIG_ED25519 {
+        return c.keyType == KEY_ED25519 && sig.len == 64 && ed25519Verify(c.key.ptr, msg.ptr, msg.len as usize, sig.ptr)
+    }
+    if alg < SIG_RSA_PKCS1_SHA256 || alg > SIG_RSA_PSS_SHA512 { return false }
+    local h: i32 = (alg - 1) % 3 == 0 ? DIGEST_SHA256 : (alg - 1) % 3 == 1 ? DIGEST_SHA384 : DIGEST_SHA512
+    local hash: [u8; 64] = [0; 64]
+    local hl = digestLen(h)
+    digest(h, msg.ptr, msg.len as usize, &hash[0])
+    if alg >= SIG_ECDSA_SHA256 && alg <= SIG_ECDSA_SHA512 {
+        local size: usize = c.keyType == KEY_EC_P256 ? 32 : c.keyType == KEY_EC_P384 ? 48 : c.keyType == KEY_EC_P521 ? 66 : 0
+        local curve: i32 = size == 32 ? ECDSA_P256 : size == 48 ? ECDSA_P384 : ECDSA_P521
+        if size == 0 { return false }
+        // Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER } (RFC 3279 section 2.2.3)
+        local outer = der(sig)
+        local pair = outer.enter(SEQUENCE)
+        local rText = pair.unsigned()
+        local sText = pair.unsigned()
+        if !pair.done() || !outer.done() { return false }
+        local r: [u8; 66] = [0; 66]
+        local s: [u8; 66] = [0; 66]
+        if !fixed(rText, &r[0], size) || !fixed(sText, &s[0], size) { return false }
+        return ecdsaVerify(curve, &c.key.ptr[1], &c.key.ptr[1 + size], &hash[0], hl, &r[0], &s[0])
+    }
+    if c.keyType != KEY_RSA { return false }
+    local n = c.key
+    local e = c.rsaE
+    if alg >= SIG_RSA_PSS_SHA256 {
+        return rsaVerifyPss(n.ptr, n.len as usize, e.ptr, e.len as usize, sig.ptr, sig.len as usize, h, &hash[0], hl)
+    }
+    return rsaVerifyPkcs1(n.ptr, n.len as usize, e.ptr, e.len as usize, sig.ptr, sig.len as usize, h, &hash[0], hl)
+}
+
+/// Whether the key of `issuer` made the signature of `c`.
+export fn signedBy(c: *Cert, issuer: *Cert) -> bool { return verifySignature(issuer, c.sigAlg, c.tbs, c.sig) }
+
+// ---- names -------------------------------------------------------------------------------------------------------
+
+/// `a` and `b` without regard to the case of ASCII letters.
+export fn sameName(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len as usize { if toLower(a.ptr[i]) != toLower(b.ptr[i]) { return false } }
+    return true
+}
+
+/// Whether the dNSName `pattern` covers `host`. A `*` is a whole first label and stands for one label, and two more follow it
+/// (RFC 9525 section 6.3, https://www.rfc-editor.org/rfc/rfc9525#section-6.3).
+fn covers(pattern: str, host: str) -> bool {
+    if pattern.len < 3 || pattern.ptr[0] != b'*' || pattern.ptr[1] != b'.' { return sameName(pattern, host) }
+    local tail = part(pattern, 1, pattern.len as usize - 1)
+    local dots = 0
+    for ch in tail { if ch == b'.' { dots++ } }
+    local first: usize = 0
+    while first < host.len as usize && host.ptr[first] != b'.' { first++ }
+    return dots >= 2 && first > 0 && sameName(tail, part(host, first, host.len as usize - first))
+}
+
+/// Whether subjectAltName names the DNS name `host`; a final dot of `host` is ignored. The subject is never looked at (RFC 9525
+/// section 2).
+export fn hasDnsName(c: *Cert, host: str) -> bool {
+    local name = endsWith(host, ".") ? part(host, 0, host.len as usize - 1) : host
+    if name.len == 0 { return false }
+    local list = der(c.names)
+    while list.peek() != 0 {
+        local v = list.any()
+        if v.tag == NAME_DNS && covers(v.body, name) { return true }
+    }
+    return false
+}
+
+/// Whether subjectAltName holds the IP address `ip`, 4 or 16 bytes.
+export fn hasIp(c: *Cert, ip: str) -> bool {
+    local list = der(c.names)
+    while list.peek() != 0 {
+        local v = list.any()
+        if v.tag == NAME_IP && v.body == ip { return true }
+    }
+    return false
+}
