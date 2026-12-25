@@ -1,23 +1,26 @@
 // xl-xls/sign: signature schemes (RFC 8446 section 4.2.3): which ones the client offers, what each means for a
 // given certificate key and protocol version, how the server picks one from the client's list, and the signing
 // itself. Supported:
-//   ecdsa_secp256r1_sha256 0x0403, ecdsa_secp384r1_sha384 0x0503: in TLS 1.3 bound to the curve; in TLS 1.2 they
-//     mean "ECDSA with this hash" on any curve (RFC 8422 section 5.1.3), and the server signs with its own curve's.
+//   ecdsa_secp256r1_sha256 0x0403, ecdsa_secp384r1_sha384 0x0503, ecdsa_secp521r1_sha512 0x0603: in TLS 1.3 bound to
+//     the curve; in TLS 1.2 they mean "ECDSA with this hash" on any curve (RFC 8422 section 5.1.3), and the server signs
+//     with its own curve's.
+//   ed25519 0x0807: both versions (RFC 8422 section 5.1.3 for TLS 1.2).
 //   rsa_pss_rsae_sha256/384/512 0x0804..0x0806: both versions (RFC 8446 section 4.2.3 allows them in TLS 1.2).
 //   rsa_pkcs1_sha256/384/512 0x0401, 0x0501, 0x0601: TLS 1.2 ServerKeyExchange only; TLS 1.3 forbids them in
 //     CertificateVerify (they are still offered for certificate signatures).
-// SHA-1 and the RSASSA-PSS-key (`rsa_pss_pss_*`) and EdDSA schemes are not offered.
+// SHA-1, the RSASSA-PSS-key (`rsa_pss_pss_*`) and the Ed448 schemes are not offered. The server signs with RSA, P-256 and P-384 keys.
 from "std/sys" import sysRandom
 from "std/crypto/hash/digest" import digest, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512
 from "std/crypto/sig/rsa" import rsaSignPss, rsaSignPkcs1
 from "std/crypto/sig/ecdsa" import ecdsaSign, ECDSA_P256, ECDSA_P384
 from "std/crypto/x509/privkey" import PrivKey
-from "std/crypto/x509/x509" import Cert, x509VerifySignature, KEY_RSA, KEY_EC_P256, KEY_EC_P384
-from "std/crypto/x509/x509" import SIG_ECDSA_SHA256, SIG_ECDSA_SHA384, SIG_RSA_PSS_SHA256, SIG_RSA_PSS_SHA384, SIG_RSA_PSS_SHA512
-from "std/crypto/x509/x509" import SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512
+from "std/str" import fromParts
+from "x509/cert" import Cert, verifySignature, KEY_RSA, KEY_EC_P256, KEY_EC_P384, KEY_EC_P521, KEY_ED25519
+from "x509/cert" import SIG_ECDSA_SHA256, SIG_ECDSA_SHA384, SIG_ECDSA_SHA512, SIG_RSA_PSS_SHA256, SIG_RSA_PSS_SHA384, SIG_RSA_PSS_SHA512
+from "x509/cert" import SIG_RSA_PKCS1_SHA256, SIG_RSA_PKCS1_SHA384, SIG_RSA_PKCS1_SHA512, SIG_ED25519
 from "wire" import emit16, get16, copyBytes
 
-global OFFERED: [u16; 8] = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+global OFFERED: [u16; 10] = [0x0403, 0x0503, 0x0603, 0x0807, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
 
 /// Writes the signature_algorithms list (without its length prefix) and returns its byte length.
 export fn offerSchemes(out: *u8) -> usize {
@@ -26,11 +29,13 @@ export fn offerSchemes(out: *u8) -> usize {
     return n
 }
 
-/// The x509 SIG_* verification algorithm for `scheme` with the key of `cert`, or 0 when the pair is not allowed.
+/// The SIG_* of `x509/cert` for `scheme` with the key of `cert`, or 0 when the pair is not allowed.
 export fn schemeAlg(scheme: usize, cert: *Cert, v13: bool) -> i32 {
-    local ec = cert.keyType == KEY_EC_P256 || cert.keyType == KEY_EC_P384
+    local ec = cert.keyType >= KEY_EC_P256 && cert.keyType <= KEY_EC_P521
     if scheme == 0x0403 && ec && (!v13 || cert.keyType == KEY_EC_P256) { return SIG_ECDSA_SHA256 }
     if scheme == 0x0503 && ec && (!v13 || cert.keyType == KEY_EC_P384) { return SIG_ECDSA_SHA384 }
+    if scheme == 0x0603 && ec && (!v13 || cert.keyType == KEY_EC_P521) { return SIG_ECDSA_SHA512 }
+    if scheme == 0x0807 && cert.keyType == KEY_ED25519 { return SIG_ED25519 }
     if cert.keyType != KEY_RSA { return 0 }
     if scheme == 0x0804 { return SIG_RSA_PSS_SHA256 }
     if scheme == 0x0805 { return SIG_RSA_PSS_SHA384 }
@@ -45,7 +50,7 @@ export fn schemeAlg(scheme: usize, cert: *Cert, v13: bool) -> i32 {
 /// Checks the peer's signature `sig` over `msg` made with `scheme` by the leaf certificate `cert`.
 export fn verifySigned(cert: *Cert, scheme: usize, v13: bool, msg: *u8, mlen: usize, sig: *u8, slen: usize) -> bool {
     local alg = schemeAlg(scheme, cert, v13)
-    return alg != 0 && x509VerifySignature(cert, alg, msg, mlen, sig, slen)
+    return alg != 0 && verifySignature(cert, alg, fromParts(msg, mlen), fromParts(sig, slen))
 }
 
 fn listHas(list: *u8, n: usize, scheme: usize) -> bool {

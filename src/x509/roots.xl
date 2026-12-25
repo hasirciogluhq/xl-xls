@@ -1,0 +1,43 @@
+// xl-xls/x509/roots: a set of trust anchors, the certificates a chain may end in. It copies what it is given.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/str" import fromParts
+from "std/encoding/pem" import pemNext
+from "cert" import Cert, parse
+
+export class RootStore {
+    certs: Vec<Cert>
+    texts: Vec<String>       // the DER the `certs` point into
+
+    fn init(self) {
+        self.certs = Vec<Cert>()
+        self.texts = Vec<String>()
+    }
+
+    /// Adds one certificate in DER; false when it cannot be read.
+    fn add(self, der: str) -> bool {
+        local text = String(der)
+        local c: Cert = Cert { }
+        // The bytes of a String stay where they are when the String moves into the list.
+        if !parse(&c, text.asStr()) { return false }
+        self.texts.push(text)
+        self.certs.push(c)
+        return true
+    }
+
+    /// Adds every CERTIFICATE block of the PEM `text` that can be read, and returns how many.
+    fn addPem(self, text: str) -> usize {
+        // the DER is three quarters of its base64
+        local cap = text.len as usize * 3 / 4 + 3
+        local room = String()
+        room.reserve(cap)
+        local at: usize = 0
+        local added: usize = 0
+        while true {
+            local n = pemNext(text.ptr, text.len as usize, &at, "CERTIFICATE", room.ptr, cap)
+            if n == 0 { return added }
+            if self.add(fromParts(room.ptr, n)) { added++ }
+        }
+        return added
+    }
+}

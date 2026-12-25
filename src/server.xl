@@ -6,7 +6,7 @@
 // gets a HelloRetryRequest for the first group in its list that the server has. No client certificates, no resumption.
 // A TLS 1.2 ClientHello carrying TLS_FALLBACK_SCSV while TLS 1.3 is allowed is a downgrade (RFC 7507 section 3).
 from "std/sys" import sysMap, sysUnmap
-from "std/crypto/x509/x509" import KEY_RSA, KEY_EC_P384
+from "x509/cert" import KEY_RSA, KEY_EC_P384
 from "conn" import TlsConn, TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_VERSION, TLS_ERR_MEMORY
 from "conn" import TLS_ERR_UNSUPPORTED, TLS_ERR_FINISHED, TLS_ERR_DOWNGRADE, TLS_1_2, TLS_1_3
 from "conn" import TlsTransport, connReset, connOpenOver, setSuite, isSuite13, isSuite12, suiteEcdsa

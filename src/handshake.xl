@@ -5,8 +5,9 @@
 from "std/sys" import sysRandom, sysClockSeconds
 from "std/crypto/kex/x25519" import x25519, x25519Base
 from "std/crypto/sig/ecdsa" import ecdsaKeypair, ecdhShared, ECDSA_P256, ECDSA_P384
-from "std/crypto/x509/x509" import Cert, x509Parse
-from "truststore" import trustVerifyChain
+from "std/str" import fromParts
+from "x509/cert" import Cert, parse
+from "truststore" import trustVerifyChain, TRUST_MALFORMED
 from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_CERT, TLS_ERR_CLOCK, TLS_1_2
 from "keys" import Transcript, trUpdate
 from "record" import sendRecord, recvRecord
@@ -192,8 +193,8 @@ export fn readChain(c: *TlsConn, p: *u8, n: usize, v13: bool, host: *u8, chain: 
         at += 3
         if at + cl > n || (v13 && at + cl + 2 > n) { return TLS_ERR_PROTOCOL }
         if *count >= MAX_CERTS { return TLS_ERR_CERT }
-        if !x509Parse(&chain[*count], &p[at], cl) {
-            c.trust = 0
+        if !parse(&chain[*count], fromParts(&p[at], cl)) {
+            c.trust = TRUST_MALFORMED
             return TLS_ERR_CERT
         }
         *count += 1

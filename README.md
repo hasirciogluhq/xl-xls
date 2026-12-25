@@ -78,9 +78,10 @@ needs a stdlib with `std/sys/bare` (newer than 1.9.0).
 | Suites, TLS 1.3 | `CHACHA20_POLY1305_SHA256`, `AES_128_GCM_SHA256`, `AES_256_GCM_SHA384` |
 | Suites, TLS 1.2 | the same ciphers with `ECDHE_ECDSA` and `ECDHE_RSA`; extended master secret |
 | Key exchange | X25519, P-256, P-384; HelloRetryRequest in both roles |
-| Certificates | ECDSA P-256 and P-384, RSA (PSS, and PKCS#1 v1.5 in TLS 1.2) |
+| Certificates of a server | ECDSA P-256, P-384 and P-521, Ed25519, RSA of 2048 to 4096 bits; `TlsCredentials` takes ECDSA P-256 and P-384 and RSA |
+| Validation | RFC 5280: a path to a root is found whatever the order of the certificates sent; dates, `basicConstraints`, `keyUsage`, `extendedKeyUsage`, name constraints; a critical extension that is not known is refused, SHA-1 and MD5 too |
 
-Not yet: X25519MLKEM768, client certificates, ALPN, session resumption, Ed25519 certificates, a choice of certificate by server
+Not yet: X25519MLKEM768, client certificates, ALPN, session resumption, Ed25519 keys for a server, a choice of certificate by server
 name, revocation (OCSP, CRL).
 
 Never: SSL 3, TLS 1.0 and 1.1, RSA key transport, CBC suites, RC4, renegotiation, compression.
@@ -97,7 +98,9 @@ Never: SSL 3, TLS 1.0 and 1.1, RSA key transport, CBC suites, RC4, renegotiation
 | `src/record.xl` | records, `tlsRead`, `tlsWrite`, `tlsClose` |
 | `src/keys.xl`, `src/sign.xl` | transcripts and key derivation; signature schemes |
 | `src/conn.xl`, `src/wire.xl`, `src/names.xl` | connection state, result codes and suites; bytes; IANA names |
-| `src/credentials.xl`, `src/truststore.xl` | certificate and key of a server; roots and chain validation |
+| `src/credentials.xl`, `src/truststore.xl` | certificate and key of a server; the roots of the process |
+| `src/x509/der.xl`, `cert.xl` | DER; one certificate: its fields, names and signature |
+| `src/x509/path.xl`, `roots.xl` | validation of a chain; a set of trusted roots |
 
 ## Test
 

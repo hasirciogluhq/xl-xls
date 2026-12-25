@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds and runs every test at -O0 and -O2, the two in parallel. What runs depends on the host:
-#   everywhere      test/unit/tls.test.xl; test/e2e/over.xl (TLS over a stream the program brings); test/e2e/client.xl against
+#   everywhere      test/unit/*.test.xl; test/e2e/over.xl (TLS over a stream the program brings); test/e2e/client.xl against
 #                   test/e2e/server.xl, with an RSA and an ECDSA certificate, TLS 1.3 and TLS 1.2
 #   with openssl    test/e2e/retry.xl: a server that takes only P-256 or P-384 (another implementation as the peer)
 #   Linux x86-64    test/e2e/bare/x86_64.xl: client and server in a kernel, booted in QEMU (built only when it is missing)
@@ -83,7 +83,8 @@ kernel() {
 level() {  # -O0 or -O2, in its own directory; first port
   local o=$1 port=$2
   cd "$work/$o" || return
-  check "unit $o" program "$root/test/unit/tls.test.xl" unit "$o"
+  local t
+  for t in tls path; do check "unit $t $o" program "$root/test/unit/$t.test.xl" "$t" "$o"; done
   check "over a stream $o" program "$e2e/over.xl" over "$o"
   check "client and server, RSA $o" pair rsa "$port" "$o"
   check "client and server, ECDSA $o" pair ec $((port + 1)) "$o" -D tlsEc=1

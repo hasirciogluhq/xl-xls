@@ -1,0 +1,104 @@
+// xl-xls/x509/der: reads DER (ITU-T X.690, https://www.itu.int/rec/T-REC-X.690) from untrusted bytes. Nothing is copied: a value is a
+// view into the text it was read from, which must outlive it.
+from "std/str" import fromParts
+
+/// What is left to read of a sequence of values. A failed read sets `bad` and yields empty values from then on, so a caller may read
+/// a whole structure and ask once at the end (`done`).
+export class Der {
+    rest: str
+    bad: bool
+
+    fn init(self, text: str) { self.rest = text }
+
+    /// The tag of the next value, 0 when nothing is left.
+    fn peek(self) -> u8 { return self.bad || self.rest.len == 0 ? 0 : self.rest.ptr[0] }
+
+    /// Everything was read and nothing was malformed.
+    fn done(self) -> bool { return !self.bad && self.rest.len == 0 }
+
+    /// The next value, whatever its tag. Only definite lengths in their shortest form are DER (X.690 section 10.1).
+    fn any(self) -> Value {
+        local s = self.rest
+        local size = s.len as usize
+        local none = Value { tag: 0, body: "", whole: "" }
+        if self.bad || size < 2 { return self.refuse(none) }
+        local n = s.ptr[1] as usize
+        local head: usize = 2
+        if n >= 128 {
+            local bytes = n - 128
+            if bytes == 0 || bytes > 3 || size < 2 + bytes { return self.refuse(none) }
+            n = 0
+            for i in 0..bytes { n = n * 256 + s.ptr[2 + i] as usize }
+            if n < 128 || (n >> ((bytes - 1) * 8)) == 0 { return self.refuse(none) }
+            head += bytes
+        }
+        if n > size - head { return self.refuse(none) }
+        self.rest = part(s, head + n, size - head - n)
+        return Value { tag: s.ptr[0], body: part(s, head, n), whole: part(s, 0, head + n) }
+    }
+
+    /// The content of the next value, which must have `tag`.
+    fn take(self, tag: u8) -> str {
+        if self.peek() != tag { self.bad = true }
+        return self.any().body
+    }
+
+    /// The content of the next value when it has `tag`, else "" with nothing read.
+    fn optional(self, tag: u8) -> str { return self.peek() == tag ? self.any().body : "" }
+
+    /// A reader of the next value, a constructed one with `tag`.
+    fn enter(self, tag: u8) -> Der {
+        local inner = der(self.take(tag))
+        inner.bad = self.bad
+        return inner
+    }
+
+    /// The bytes of a BIT STRING that ends at a byte boundary, as keys and signatures do.
+    fn bits(self) -> str {
+        local b = self.take(BIT_STRING)
+        if b.len == 0 || b.ptr[0] != 0 {
+            self.bad = true
+            return ""
+        }
+        return part(b, 1, b.len as usize - 1)
+    }
+
+    /// The magnitude of an INTEGER that is not negative, without leading zeros.
+    fn unsigned(self) -> str {
+        local b = self.take(INTEGER)
+        if b.len == 0 || b.ptr[0] >= 128 {
+            self.bad = true
+            return ""
+        }
+        local at: usize = 0
+        while at + 1 < b.len as usize && b.ptr[at] == 0 { at++ }
+        return part(b, at, b.len as usize - at)
+    }
+
+    fn refuse(self, none: Value) -> Value {
+        self.bad = true
+        self.rest = ""
+        return none
+    }
+}
+
+/// One value: its tag, its content, and the whole of it with tag and length.
+export struct Value {
+    tag: u8
+    body: str
+    whole: str
+}
+
+export const BOOLEAN: u8 = 0x01
+export const INTEGER: u8 = 0x02
+export const BIT_STRING: u8 = 0x03
+export const OCTET_STRING: u8 = 0x04
+export const OID: u8 = 0x06
+export const UTC_TIME: u8 = 0x17
+export const GENERALIZED_TIME: u8 = 0x18
+export const SEQUENCE: u8 = 0x30
+
+export fn der(text: str) -> Der { return Der(text) }
+
+/// The part of `s` from byte `at` on, `n` bytes long.
+export fn part(s: str, at: usize, n: usize) -> str { return fromParts(&s.ptr[at], n) }
