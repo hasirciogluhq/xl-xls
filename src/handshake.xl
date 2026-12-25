@@ -1,12 +1,14 @@
 // xl-xls/handshake: the pieces both sides and both versions share: the handshake message reader (`Hs`, `nextHs`,
-// `sendHs`), the ECDHE key exchange over the named groups x25519, secp256r1 and secp384r1 (RFC 8446 section 4.2.7,
+// `sendHs`), the key exchange over X25519MLKEM768 and the named groups x25519, secp256r1 and secp384r1 (RFC 8446 section 4.2.7,
 // RFC 8422 section 5.1.1; points uncompressed, RFC 8446 section 4.2.8.2), and the application protocol (ALPN).
 from "std/sys" import sysRandom
 from "std/crypto/kex/x25519" import x25519, x25519Base
+from "std/crypto/kex/mlkem" import mlkem768PublicKey, mlkem768Encapsulate, mlkem768Decapsulate
+from "std/crypto/ct" import secureZero
 from "std/crypto/sig/ecdsa" import ecdsaKeypair, ecdhShared, ECDSA_P256, ECDSA_P384
 from "std/str/string" import String
 from "std/collections/vec" import Vec
-from "conn" import TlsConn, TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_ALERT, TLS_ERR_ALPN, TLS_1_2
+from "conn" import TlsConn, TLS_OK, TLS_ERR_PROTOCOL, TLS_ERR_ENTROPY, TLS_ERR_ALERT, TLS_ERR_ALPN, TLS_1_2
 from "config" import TlsClientConfig
 from "credentials" import TlsCredentials
 from "keys" import Transcript, trUpdate
@@ -19,6 +21,13 @@ export define MAX_CERTS = 8
 export define GROUP_X25519 = 0x001d
 export define GROUP_P256 = 0x0017
 export define GROUP_P384 = 0x0018
+
+/// ML-KEM-768 with x25519, for TLS 1.3 only: a recording made today stays closed to a quantum computer, and the exchange is no weaker
+/// than x25519 if ML-KEM turns out to be. (https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/)
+export define GROUP_HYBRID = 0x11ec
+define HYBRID_KEY = 1184                 // the ML-KEM part of the client's share; 32 bytes of x25519 follow
+define HYBRID_CIPHERTEXT = 1088          // the same of the server's
+export define SHARE_MAX = 1184 + 32
 
 /// The random of a HelloRetryRequest: SHA-256 of "HelloRetryRequest" (RFC 8446 section 4.1.3).
 export global HRR_RANDOM: [u8; 32] = [0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
@@ -41,12 +50,13 @@ export struct ClientHs {
     host: *u8
     random: [u8; 32]
     serverRandom: [u8; 32]
-    x: Kex                   // the key share offered for TLS 1.3: x25519, or the group a HelloRetryRequest named
+    x: Kex                   // the key shares offered for TLS 1.3: the hybrid with its x25519 half, or the group a HelloRetryRequest named
     cookie: *u8              // of the HelloRetryRequest, in `Hs.buf`; nil without one
     cookieLen: usize
     retried: bool            // a HelloRetryRequest was answered
-    share: [u8; 97]          // TLS 1.3: the server's key_share
+    share: [u8; SHARE_MAX]   // TLS 1.3: the server's key_share
     shareLen: usize
+    group: usize             // and its group
     ems: bool                // TLS 1.2: the server agreed to the extended master secret (RFC 7627)
 }
 
@@ -55,7 +65,7 @@ export struct ServerHs {
     random: [u8; 32]         // the client's
     sid: [u8; 32]
     sidLen: usize
-    share: [u8; 97]          // TLS 1.3: the client's key share for `group`
+    share: [u8; SHARE_MAX]   // TLS 1.3: the client's key share for `group`
     shareLen: usize          // 0: it sent none the server can use
     retried: bool            // TLS 1.3: this is the ClientHello that answers our HelloRetryRequest
     group: usize             // the (EC)DHE group
@@ -144,22 +154,33 @@ export fn sendCcs(c: *TlsConn) -> bool {
     return sendRecord(c, 20, &one[0], 1)
 }
 
-// ---- ECDHE ---------------------------------------------------------------------------------------------------
+// ---- key exchange ----------------------------------------------------------------------------------------------
 
 /// An ephemeral key pair of one group. `pub` is what goes on the wire: 32 bytes for x25519 (RFC 7748), the
-/// uncompressed point 04 || X || Y for the NIST curves (65 or 97 bytes).
+/// uncompressed point 04 || X || Y for the NIST curves (65 or 97 bytes). For the hybrid it is the ML-KEM key or ciphertext followed by
+/// the x25519 value.
 export struct Kex {
     group: usize
-    priv: [u8; 48]
-    pub: [u8; 97]
+    priv: [u8; 48]           // of the hybrid: the x25519 half
+    seed: [u8; 64]           // of the hybrid: the ML-KEM private key (FIPS 203 section 7.1, d || z)
+    pub: [u8; SHARE_MAX]
     pubLen: usize
 }
 
+/// The groups of both versions.
 export fn groupKnown(g: usize) -> bool { return g == GROUP_X25519 || g == GROUP_P256 || g == GROUP_P384 }
+
+export fn groupKnown13(g: usize) -> bool { return g == GROUP_HYBRID || groupKnown(g) }
 
 /// A fresh key pair for `group`; false without entropy or for an unknown group.
 export fn kexNew(k: *Kex, group: usize) -> bool {
     k.group = group
+    if group == GROUP_HYBRID {
+        if !sysRandom(&k.priv[0], 32) || !sysRandom(&k.seed[0], 64) { return false }
+        k.pubLen = HYBRID_KEY + 32
+        mlkem768PublicKey(&k.seed[0], &k.pub[0])
+        return x25519Base(&k.pub[HYBRID_KEY], &k.priv[0])
+    }
     if group == GROUP_X25519 {
         k.pubLen = 32
         return sysRandom(&k.priv[0], 32) && x25519Base(&k.pub[0], &k.priv[0])
@@ -173,8 +194,14 @@ export fn kexNew(k: *Kex, group: usize) -> bool {
 
 /// The shared secret with the peer's public value `peer[0..plen]`: the x25519 output or the x coordinate of the ECDH
 /// point (RFC 8446 section 7.4, RFC 8422 section 5.10). Returns its length, 0 for an invalid peer value (wrong length,
-/// not on the curve, or an all-zero x25519 result).
+/// not on the curve, or an all-zero x25519 result). A hybrid key pair is that of a client, and `out` takes 64 bytes: the ML-KEM secret,
+/// then the x25519 one.
 export fn kexShared(k: *Kex, peer: *u8, plen: usize, out: *u8) -> usize {
+    if k.group == GROUP_HYBRID {
+        if plen != HYBRID_CIPHERTEXT + 32 || !x25519(&out[32], &k.priv[0], &peer[HYBRID_CIPHERTEXT]) { return 0 }
+        mlkem768Decapsulate(&k.seed[0], peer, out)
+        return 64
+    }
     if k.group == GROUP_X25519 {
         if plen != 32 || !x25519(out, &k.priv[0], peer) { return 0 }
         return 32
@@ -184,6 +211,35 @@ export fn kexShared(k: *Kex, peer: *u8, plen: usize, out: *u8) -> usize {
     local curve = k.group == GROUP_P256 ? ECDSA_P256 : ECDSA_P384
     if !ecdhShared(curve, &k.priv[0], &peer[1], &peer[1 + size], out) { return 0 }
     return size
+}
+
+/// The secret of a TLS 1.3 client with the server's share `peer[0..plen]` of `group`: the group of `k`, or the x25519 share that went
+/// out beside the hybrid one with the same private key.
+export fn kexClient(k: *Kex, group: usize, peer: *u8, plen: usize, out: *u8) -> usize {
+    if group == k.group { return kexShared(k, peer, plen, out) }
+    return group == GROUP_X25519 && k.group == GROUP_HYBRID && plen == 32 && x25519(out, &k.priv[0], peer) ? 32 : 0
+}
+
+/// The answer of a TLS 1.3 server to the client's share `peer[0..plen]`: fills `k` with the server's share and `out` with the secret, up to
+/// 64 bytes, and sets `*len` to its length.
+export fn kexServer(k: *Kex, group: usize, peer: *u8, plen: usize, out: *u8, len: *usize) -> i32 {
+    if group != GROUP_HYBRID {
+        if !kexNew(k, group) { return TLS_ERR_ENTROPY }
+        *len = kexShared(k, peer, plen, out)
+        return *len == 0 ? TLS_ERR_PROTOCOL : TLS_OK
+    }
+    if plen != HYBRID_KEY + 32 { return TLS_ERR_PROTOCOL }
+    local random: [u8; 32] = [0; 32]
+    defer secureZero(&random[0], 32)
+    if !sysRandom(&k.priv[0], 32) || !sysRandom(&random[0], 32) { return TLS_ERR_ENTROPY }
+    k.group = group
+    k.pubLen = HYBRID_CIPHERTEXT + 32
+    *len = 64
+    if !mlkem768Encapsulate(peer, &random[0], &k.pub[0], out) || !x25519Base(&k.pub[HYBRID_CIPHERTEXT], &k.priv[0]) ||
+       !x25519(&out[32], &k.priv[0], &peer[HYBRID_KEY]) {
+        return TLS_ERR_PROTOCOL
+    }
+    return TLS_OK
 }
 
 // ---- ALPN (RFC 7301) -----------------------------------------------------------------------------------------

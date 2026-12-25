@@ -60,6 +60,7 @@ export fn server12(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
     // ---- ServerKeyExchange: params = curve_type 3 (named_curve) || group || point; the signature covers
     //      client_random || server_random || params (RFC 8422 section 5.4)
     local k: Kex = Kex { }
+    c.group = s.group as u16
     if !kexNew(&k, s.group) { return TLS_ERR_ENTROPY }
     local signed: [u8; 64 + 4 + 97] = [0; 64 + 4 + 97]
     copyBytes(&signed[0], &s.random[0], 32)

@@ -1,8 +1,8 @@
 // xl-xls/server: the server entry points and the ClientHello, after which `server13` or `server12` finishes the
 // handshake. The server takes the newest version both sides allow (`TlsServerConfig`), the certificate for the name the client asked for,
 // the client's first cipher suite it supports (for TLS 1.2 one that matches the key type: ECDSA suites for an EC
-// key, RSA suites for an RSA key), its first group among x25519, P-256 and P-384, and a signature scheme for the key
-// (`pickScheme`). A TLS 1.3 client whose key shares are all for groups the server does not have (X25519MLKEM768)
+// key, RSA suites for an RSA key), its first group among X25519MLKEM768 (TLS 1.3), x25519, P-256 and P-384, and a signature scheme for the key
+// (`pickScheme`). A TLS 1.3 client whose key shares are all for groups the server does not have
 // gets a HelloRetryRequest for the first group in its list that the server has. No resumption.
 // A TLS 1.2 ClientHello carrying TLS_FALLBACK_SCSV while TLS 1.3 is allowed is a downgrade (RFC 7507 section 3).
 from "std/sys" import sysMap, sysUnmap
@@ -16,17 +16,17 @@ from "conn" import TlsTransport, connReset, connOpenOver, setSuite, isSuite13, i
 from "credentials" import TlsCredentials
 from "keys" import trInit, trUpdate
 from "record" import fail
-from "handshake" import Hs, ServerHs, HS_BUF, GROUP_P256, GROUP_P384, nextHs, groupKnown, atBoundary, protocolsFit, chooseProtocol
+from "handshake" import Hs, ServerHs, HS_BUF, GROUP_P256, GROUP_P384, nextHs, groupKnown, groupKnown13, SHARE_MAX, atBoundary, protocolsFit, chooseProtocol
 from "sign" import pickScheme
 from "server13" import server13, retry13
 from "server12" import server12
 from "wire" import get16, get24, copyBytes, ctEq
 
-/// The first group of a supported_groups list that the server has, or 0.
-fn firstKnown(groups: *u8, len: usize) -> usize {
+/// The first group of a supported_groups list that the server has for the version, or 0.
+fn firstKnown(groups: *u8, len: usize, v13: bool) -> usize {
     local i: usize = 0
     while i + 1 < len {
-        if groupKnown(get16(&groups[i])) { return get16(&groups[i]) }
+        if v13 ? groupKnown13(get16(&groups[i])) : groupKnown(get16(&groups[i])) { return get16(&groups[i]) }
         i += 2
     }
     return 0
@@ -173,7 +173,7 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
                     local kl = get16(&e[q + 2])
                     if q + 4 + kl > end { return TLS_ERR_PROTOCOL }
                     // the first share of a known group is the client's preferred one
-                    if s.shareLen == 0 && groupKnown(get16(&e[q])) && kl > 0 && kl <= 97 {
+                    if s.shareLen == 0 && groupKnown13(get16(&e[q])) && kl > 0 && kl <= SHARE_MAX {
                         s.group = get16(&e[q])
                         s.shareLen = kl
                         copyBytes(&s.share[0], &e[q + 4], kl)
@@ -229,7 +229,7 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
         w.v13 = true
         if !chooseCredentials(c, cfg, s, &w) { return TLS_ERR_UNSUPPORTED }
         // Without a usable share: the group a HelloRetryRequest names.
-        if s.shareLen == 0 { s.group = firstKnown(groups, gLen) }
+        if s.shareLen == 0 { s.group = firstKnown(groups, gLen, true) }
         if s.group == 0 { return TLS_ERR_UNSUPPORTED }
         setSuite(c, TLS_1_3, pick)
         return TLS_OK
@@ -238,7 +238,7 @@ fn readClientHello(c: *TlsConn, cfg: *TlsServerConfig, s: *ServerHs, body: *u8, 
     if fallback && cfg.maxVersion >= TLS_1_3 { return TLS_ERR_DOWNGRADE }
     if !chooseCredentials(c, cfg, s, &w) { return TLS_ERR_UNSUPPORTED }
     // no supported_groups: RFC 8422 section 4 lets the server choose; P-256 is the one every client has
-    s.group = gLen == 0 ? GROUP_P256 : firstKnown(groups, gLen)
+    s.group = gLen == 0 ? GROUP_P256 : firstKnown(groups, gLen, false)
     if s.group == 0 || (s.pointFormats && !uncompressed) { return TLS_ERR_UNSUPPORTED }
     setSuite(c, TLS_1_2, suite12(&w, s.credentials.key.keyType != KEY_RSA))
     return TLS_OK

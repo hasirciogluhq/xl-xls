@@ -5,7 +5,7 @@ from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_FINISH
 from "credentials" import TlsCredentials
 from "keys" import Schedule13, schedule13, appSecrets13, finished13, trHash, trUpdate
 from "record" import install13
-from "handshake" import Hs, ClientHs, nextHs, sendHs, sendCcs, kexShared, atBoundary, readProtocol
+from "handshake" import Hs, ClientHs, nextHs, sendHs, sendCcs, kexClient, atBoundary, readProtocol
 from "auth" import Chain, readCertificate, checkChain, checkVerify, readRequest, sendCertificate, sendVerify
 from "sign" import pickScheme
 from "wire" import get16, ctEq
@@ -31,9 +31,10 @@ fn readExtensions(c: *TlsConn, ch: *ClientHs, b: *u8, n: usize) -> i32 {
 }
 
 export fn client13(c: *TlsConn, h: *Hs, ch: *ClientHs) -> i32 {
-    local shared: [u8; 48] = [0; 48]
-    local sharedLen = kexShared(&ch.x, &ch.share[0], ch.shareLen, &shared[0])
+    local shared: [u8; 64] = [0; 64]
+    local sharedLen = kexClient(&ch.x, ch.group, &ch.share[0], ch.shareLen, &shared[0])
     if sharedLen == 0 { return TLS_ERR_PROTOCOL }
+    c.group = ch.group as u16
     local th: [u8; 48] = [0; 48]
     local hl = trHash(&h.th, &th[0])
     local k: Schedule13 = Schedule13 { }

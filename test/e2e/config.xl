@@ -113,6 +113,7 @@ fn protocols(version: u16, roots: *RootStore) {
     local both = Case("localhost", &c, &s)
     check(both.result == TLS_OK && both.protocol.equals("h2") && seen.protocol.equals("h2"), "the server's order decides", version)
     check(both.c.version == version, "the version", version)
+    check(both.c.group == (version == TLS_1_3 ? 0x11ec : 0x001d), "the key exchange", version)
 
     local plain = TlsClientConfig()
     plain.maxVersion = version
