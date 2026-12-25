@@ -1,9 +1,9 @@
 // xl-xls/client: the client entry points, the ClientHello and the ServerHello, after which `client13` or
 // `client12` finishes the handshake. One ClientHello offers both versions (RFC 8446 section 4.1.2 and
-// appendix D): TLS 1.3 through supported_versions and an x25519 key_share, TLS 1.2 through legacy_version 0x0303,
+// appendix D): TLS 1.3 through supported_versions and key shares of X25519MLKEM768 and x25519, TLS 1.2 through legacy_version 0x0303,
 // its suites, ec_point_formats, extended_master_secret and renegotiation_info.
 // A TLS 1.2 ServerHello from a server that also speaks TLS 1.3 is refused through the downgrade sentinel in its
-// random (RFC 8446 section 4.1.3). A server that wants another group than x25519 says so in a HelloRetryRequest, and the
+// random (RFC 8446 section 4.1.3). A server that wants another group says so in a HelloRetryRequest, and the
 // ClientHello is sent again with a share of that group (section 4.1.4).
 from "std/sys" import sysMap, sysUnmap, sysRandom
 from "config" import TlsClientConfig
@@ -15,7 +15,7 @@ from "conn" import TLS_ERR_RETRY, TLS_ERR_ALPN, TLS_ERR_UNSUPPORTED, TLS_ERR_DOW
 from "conn" import TlsTransport, connReset, connOpenOver, setSuite, suites13, suites12, isSuite13, isSuite12
 from "keys" import trInit, trUpdate, trHash
 from "record" import fail
-from "handshake" import Hs, ClientHs, HS_BUF, GROUP_X25519, GROUP_P256, GROUP_P384, HRR_RANDOM, nextHs, sendHs, kexNew, atBoundary
+from "handshake" import Hs, ClientHs, HS_BUF, GROUP_HYBRID, GROUP_X25519, SHARE_MAX, GROUP_P256, GROUP_P384, HRR_RANDOM, nextHs, sendHs, kexNew, atBoundary
 from "handshake" import protocolsFit, offerProtocols, readProtocol
 from "sign" import offerSchemes
 from "client13" import client13
@@ -59,8 +59,10 @@ fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, out: *u8) -> usize {
     }
     // supported_groups (RFC 8446 section 4.2.7)
     emit16(out, &n, 10)
-    emit16(out, &n, 8)
-    emit16(out, &n, 6)
+    local gl: usize = max >= TLS_1_3 ? 8 : 6
+    emit16(out, &n, gl + 2)
+    emit16(out, &n, gl)
+    if max >= TLS_1_3 { emit16(out, &n, GROUP_HYBRID) }
     emit16(out, &n, GROUP_X25519)
     emit16(out, &n, GROUP_P256)
     emit16(out, &n, GROUP_P384)
@@ -95,13 +97,19 @@ fn buildHello(ch: *ClientHs, hostLen: usize, sid: *u8, out: *u8) -> usize {
         emit(out, &n, vl as u8)
         emit16(out, &n, TLS_1_3)
         if min <= TLS_1_2 { emit16(out, &n, TLS_1_2) }
-        // key_share: one group (RFC 8446 section 4.2.8)
+        // key_share (RFC 8446 section 4.2.8): one group, and beside the hybrid its x25519 half, for a server without ML-KEM
+        local half: usize = ch.x.group == GROUP_HYBRID ? 36 : 0
         emit16(out, &n, 51)
-        emit16(out, &n, ch.x.pubLen + 6)
-        emit16(out, &n, ch.x.pubLen + 4)
+        emit16(out, &n, ch.x.pubLen + 6 + half)
+        emit16(out, &n, ch.x.pubLen + 4 + half)
         emit16(out, &n, ch.x.group)
         emit16(out, &n, ch.x.pubLen)
         emitBytes(out, &n, &ch.x.pub[0], ch.x.pubLen)
+        if half > 0 {
+            emit16(out, &n, GROUP_X25519)
+            emit16(out, &n, 32)
+            emitBytes(out, &n, &ch.x.pub[ch.x.pubLen - 32], 32)
+        }
         // cookie, as the server sent it (RFC 8446 section 4.2.2)
         if ch.cookieLen > 0 {
             emit16(out, &n, 44)
@@ -188,9 +196,8 @@ fn readServerHello(c: *TlsConn, ch: *ClientHs, body: *u8, blen: usize, sid: *u8)
                 if el != 2 { return TLS_ERR_PROTOCOL }
                 version = get16(&body[at])
             } else if et == 51 {
-                if el < 4 || get16(&body[at]) != ch.x.group || get16(&body[at + 2]) != el - 4 || el - 4 > 97 {
-                    return TLS_ERR_PROTOCOL
-                }
+                if el < 4 || get16(&body[at + 2]) != el - 4 || el - 4 > SHARE_MAX { return TLS_ERR_PROTOCOL }
+                ch.group = get16(&body[at])                      // `kexClient` refuses one that was not offered
                 ch.shareLen = el - 4
                 copyBytes(&ch.share[0], &body[at + 4], ch.shareLen)
             } else if et == 23 {
@@ -228,7 +235,7 @@ fn clientHandshake(c: *TlsConn, h: *Hs, ch: *ClientHs, hostLen: usize) -> i32 {
     local max = ch.cfg.maxVersion
     local sid: [u8; 32] = [0; 32]
     if !sysRandom(&ch.random[0], 32) || !sysRandom(&sid[0], 32) { return TLS_ERR_ENTROPY }
-    if max >= TLS_1_3 && !kexNew(&ch.x, GROUP_X25519) { return TLS_ERR_ENTROPY }
+    if max >= TLS_1_3 && !kexNew(&ch.x, GROUP_HYBRID) { return TLS_ERR_ENTROPY }
     trInit(&h.th)
     if !sendHs(c, h, h.out, buildHello(ch, hostLen, &sid[0], h.out)) { return TLS_ERR_IO }
     local err: i32 = TLS_OK

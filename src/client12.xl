@@ -79,6 +79,7 @@ export fn client12(c: *TlsConn, h: *Hs, ch: *ClientHs) -> i32 {
 
     // ---- our flight
     local k: Kex = Kex { }
+    c.group = group as u16
     if !kexNew(&k, group) { return TLS_ERR_ENTROPY }
     local pms: [u8; 48] = [0; 48]
     local pmsLen = kexShared(&k, peer, plen, &pms[0])

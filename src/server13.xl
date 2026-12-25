@@ -8,7 +8,7 @@ from "conn" import TlsConn, TLS_OK, TLS_ERR_IO, TLS_ERR_PROTOCOL, TLS_ERR_FINISH
 from "config" import TlsServerConfig
 from "keys" import Schedule13, schedule13, appSecrets13, finished13, trHash, trInit, trUpdate
 from "record" import install13
-from "handshake" import Hs, ServerHs, Kex, HRR_RANDOM, nextHs, sendHs, sendCcs, kexNew, kexShared, atBoundary, answerProtocol
+from "handshake" import Hs, ServerHs, Kex, HRR_RANDOM, nextHs, sendHs, sendCcs, kexServer, atBoundary, answerProtocol
 from "auth" import Chain, sendCertificate, sendVerify, sendRequest, readClient, checkVerify
 from "wire" import emit, emit16, emit24, emitBytes, patch16, patch24, ctEq
 
@@ -61,10 +61,12 @@ export fn server13(c: *TlsConn, h: *Hs, cfg: *TlsServerConfig, s: *ServerHs) -> 
     local tmp = h.out
     local k: Kex = Kex { }
     local random: [u8; 32] = [0; 32]
-    if !kexNew(&k, s.group) || !sysRandom(&random[0], 32) { return TLS_ERR_ENTROPY }
-    local shared: [u8; 48] = [0; 48]
-    local sharedLen = kexShared(&k, &s.share[0], s.shareLen, &shared[0])
-    if sharedLen == 0 { return TLS_ERR_PROTOCOL }
+    if !sysRandom(&random[0], 32) { return TLS_ERR_ENTROPY }
+    local shared: [u8; 64] = [0; 64]
+    local sharedLen: usize = 0
+    local e = kexServer(&k, s.group, &s.share[0], s.shareLen, &shared[0], &sharedLen)
+    if e != TLS_OK { return e }
+    c.group = s.group as u16
 
     local n: usize = serverHello(c, s, &random[0], &k, tmp)
     if !sendHs(c, h, tmp, n) { return TLS_ERR_IO }

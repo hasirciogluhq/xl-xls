@@ -56,6 +56,7 @@ export struct TlsConn {
     layered: bool
     version: u16             // TLS_1_2 or TLS_1_3 once the handshake has chosen it, 0 before
     suite: u16               // IANA cipher suite code (`tlsCipherSuiteName` names it)
+    group: u16               // IANA code of the key exchange group: 0x11ec X25519MLKEM768, 0x001d x25519, 0x0017 P-256, 0x0018 P-384
     keyLen: usize            // AEAD key bytes: 16 or 32
     hashAlg: i32             // DIGEST_SHA256 or DIGEST_SHA384: the hash of the suite
     wKey: [u8; 32]
@@ -122,6 +123,7 @@ export fn connReset(c: *TlsConn) {
     c.layered = false
     c.version = 0
     c.suite = 0
+    c.group = 0
     c.open = false
     c.eof = false
     c.closedByPeer = false
