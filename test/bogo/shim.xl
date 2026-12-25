@@ -1,0 +1,297 @@
+// The shim of BoGo, the protocol tests of BoringSSL (https://github.com/google/boringssl/blob/main/ssl/test/PORTING.md). The runner is a
+// TLS peer that misbehaves on purpose. It starts this program once per test, as a client or a server, and says in flags what to do.
+//
+// The program connects to the runner, sends the 8 bytes of `-shim-id`, runs the handshake, and answers every byte with its complement
+// until the runner closes. Exit status: 0 when all went well, 1 with the error on standard error, 89 for a flag the package has no
+// counterpart for, which the runner counts as "not implemented".
+//
+// Certificates are always validated here, unlike in the shim of BoringSSL: the root comes with `-trust-cert`, the name is "test".
+from "std" import String, Vec, IpAddr, eprint, println, format, fromC
+from "std/io/fs" import fsReadAllString
+from "std/net/addr" import ipv4, parseIp
+from "std/os/args" import fromArgv
+from "std/str/num" import toI64
+from "std/str/str" import fromParts
+from "std/sys" import sysTcpSocket, sysConnect, sysRead, sysWrite, sysClose, sysExit, sysSetRecvTimeout, sysShutdownWrite
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsCredentials, TlsTransport, TlsClientConfig, TlsServerConfig, RootStore
+from "github.com/hasirciogluhq/xl-xls" import TLS_OK, TLS_1_2, TLS_1_3, tlsLoadCredentials, tlsClientOverWith, tlsServerOverWith
+from "github.com/hasirciogluhq/xl-xls" import tlsRead, tlsWrite, tlsClose, tlsErrorText, tlsProtocol, tlsServerName, trustErrorText
+
+define FAILED = 1
+define UNIMPLEMENTED = 89
+define PIECE = 16384
+
+/// The connection to the runner.
+class Wire {
+    fd: i32
+
+    fn init(self, fd: i32) { self.fd = fd }
+}
+
+impl TlsTransport for Wire {
+    fn read(self, buf: *u8, n: usize) -> isize { return sysRead(self.fd, buf, n) }
+
+    fn write(self, data: *u8, n: usize) -> bool {
+        local done: usize = 0
+        while done < n {
+            local w = sysWrite(self.fd, &data[done], n - done)
+            if w <= 0 { return false }
+            done += w as usize
+        }
+        return true
+    }
+}
+
+/// What the runner asked for.
+class Options {
+    port: i64
+    id: i64
+    v6: bool
+    server: bool
+    minVersion: i64
+    maxVersion: i64
+    certs: Vec<String>
+    keys: Vec<String>
+    trust: String
+    askClient: bool
+    requireClient: bool
+    protocols: Vec<String>
+    writesFirst: bool
+    shutsDown: bool
+    readSize: i64
+    expectVersion: i64
+    expectGroup: i64
+    expectProtocol: String
+    expectName: String
+
+    fn init(self) {
+        self.port = 0
+        self.id = 0
+        self.v6 = false
+        self.server = false
+        self.minVersion = TLS_1_2
+        self.maxVersion = TLS_1_3
+        self.certs = Vec<String>()
+        self.keys = Vec<String>()
+        self.trust = String()
+        self.askClient = false
+        self.requireClient = false
+        self.protocols = Vec<String>()
+        self.writesFirst = false
+        self.shutsDown = false
+        self.readSize = PIECE
+        self.expectVersion = 0
+        self.expectGroup = 0
+        self.expectProtocol = String()
+        self.expectName = String()
+    }
+}
+
+fn unimplemented(what: str) -> never {
+    eprint(format("not implemented: {}\n", what).asStr())
+    sysExit(UNIMPLEMENTED)
+}
+
+global runner: i32 = -1           // the connection to the runner once there is one
+
+/// Ends the test. What the runner still sends is read first: closing a socket with unread data resets the connection, and the runner
+/// would sometimes see that instead of our alert.
+fn failed(what: str) -> never {
+    eprint(format("{}\n", what).asStr())
+    if runner >= 0 {
+        sysShutdownWrite(runner)
+        sysSetRecvTimeout(runner, 1000)
+        local rest: [u8; 4096] = [0; 4096]
+        while sysRead(runner, &rest[0], 4096) > 0 { }
+    }
+    sysExit(FAILED)
+}
+
+/// The value of the flag at `i`, which moves on to it.
+fn value(args: *Vec<String>, i: *usize) -> String {
+    *i = *i + 1
+    if *i >= args.length() { failed("a flag without its value") }
+    return args.get(*i).clone()
+}
+
+fn number(args: *Vec<String>, i: *usize) -> i64 {
+    local text = value(args, i)
+    local n: i64 = 0
+    if !toI64(&text, &n) { unimplemented("a number out of range") }
+    return n
+}
+
+/// The protocols of an ALPN list on the wire: each with its length in front.
+fn readProtocols(list: *String, to: *Vec<String>) {
+    local s = list.asStr()
+    local at: usize = 0
+    while at < list.length() {
+        local n = s[at] as usize
+        if n == 0 || at + 1 + n > list.length() { unimplemented("a malformed protocol list") }
+        to.push(list.slice(at + 1, n))
+        at += 1 + n
+    }
+}
+
+fn parse(args: *Vec<String>) -> Options {
+    local o = Options()
+    local i: usize = 1
+    while i < args.length() {
+        local flag = args.get(i).clone()
+        if flag.equals("-port") {
+            o.port = number(args, &i)
+        } else if flag.equals("-shim-id") {
+            o.id = number(args, &i)
+        } else if flag.equals("-ipv6") {
+            o.v6 = true
+        } else if flag.equals("-server") {
+            o.server = true
+        } else if flag.equals("-cert-file") {
+            o.certs.push(value(args, &i))
+        } else if flag.equals("-key-file") {
+            o.keys.push(value(args, &i))
+        } else if flag.equals("-trust-cert") {
+            o.trust = value(args, &i)
+        } else if flag.equals("-min-version") {
+            local v = number(args, &i)
+            if v > o.minVersion { o.minVersion = v }
+        } else if flag.equals("-max-version") {
+            local v = number(args, &i)
+            if v < o.maxVersion { o.maxVersion = v }
+        } else if flag.equals("-no-tls13") {
+            if o.maxVersion > TLS_1_2 { o.maxVersion = TLS_1_2 }
+        } else if flag.equals("-no-tls12") {
+            if o.minVersion < TLS_1_3 { o.minVersion = TLS_1_3 }
+        } else if flag.equals("-verify-peer") {
+            o.askClient = true
+        } else if flag.equals("-require-any-client-certificate") {
+            o.askClient = true
+            o.requireClient = true
+        } else if flag.equals("-advertise-alpn") {
+            readProtocols(&value(args, &i), &o.protocols)
+        } else if flag.equals("-select-alpn") {
+            o.protocols.push(value(args, &i))
+        } else if flag.equals("-expect-alpn") {
+            o.expectProtocol = value(args, &i)
+        } else if flag.equals("-expect-server-name") {
+            o.expectName = value(args, &i)
+        } else if flag.equals("-expect-version") {
+            o.expectVersion = number(args, &i)
+        } else if flag.equals("-expect-curve-id") {
+            o.expectGroup = number(args, &i)
+        } else if flag.equals("-read-size") {
+            o.readSize = number(args, &i)
+        } else if flag.equals("-shim-writes-first") {
+            o.writesFirst = true
+        } else if flag.equals("-shim-shuts-down") {
+            o.shutsDown = true
+        } else if flag.equals("-host-name") {
+            // The name is also what the certificate must cover, and those of the runner are for "test".
+            local name = value(args, &i)
+            if !name.equals("test") { unimplemented("another host name") }
+        } else if !accepted(&flag) {
+            unimplemented(flag.asStr())
+        }
+        i++
+    }
+    if o.minVersion > o.maxVersion { unimplemented("versions before TLS 1.2") }
+    if o.certs.length() != o.keys.length() { unimplemented("a certificate without a key") }
+    if !o.server && o.certs.length() > 1 { unimplemented("several certificates of a client") }
+    if o.readSize <= 0 || o.readSize > PIECE { o.readSize = PIECE }
+    return o
+}
+
+/// Flags that change nothing here: what they turn off does not exist, what they expect always holds, or they pick another way to call
+/// the API of BoringSSL.
+fn accepted(flag: *String) -> bool {
+    return flag.equals("-no-tls11") || flag.equals("-no-tls1") || flag.equals("-no-ssl3") || flag.equals("-no-ticket") ||
+        flag.equals("-expect-no-session") || flag.equals("-async") || flag.equals("-implicit-handshake") ||
+        flag.equals("-new-x509-credential")
+}
+
+fn dial(o: *Options) -> i32 {
+    local ip = o.v6 ? parseIp(&String("::1")).unwrap() : ipv4(0x7F000001)
+    local fd = sysTcpSocket(o.v6)
+    if fd < 0 || sysConnect(fd, &ip, o.port as u16) != 0 { failed("no connection to the runner") }
+    local id: [u8; 8] = [0; 8]
+    for i in 0..8 { id[i] = ((o.id as u64) >> (8 * i as u64)) as u8 }
+    if sysWrite(fd, &id[0], 8) != 8 { failed("the runner does not listen") }
+    runner = fd
+    return fd
+}
+
+fn explain(c: *TlsConn, r: i32) -> String {
+    return format("{} (code {}, alert {}, trust: {})", fromC(tlsErrorText(r)), r, c.alert, fromC(trustErrorText(c.trust)))
+}
+
+fn check(c: *TlsConn, o: *Options) {
+    if o.expectVersion != 0 && c.version as i64 != o.expectVersion { failed("unexpected version") }
+    if o.expectGroup != 0 && c.group as i64 != o.expectGroup { failed("unexpected group") }
+    if o.expectProtocol.length() > 0 && !tlsProtocol(c).equals(&o.expectProtocol) { failed("unexpected protocol") }
+    if o.expectName.length() > 0 && !tlsServerName(c).equals(&o.expectName) { failed("unexpected server name") }
+}
+
+/// Answers what the runner sends until it closes.
+fn talk(c: *TlsConn, o: *Options) {
+    if o.writesFirst && !tlsWrite(c, "hello", 5) { failed("write failed") }
+    if o.shutsDown { return }
+    local buf: [u8; PIECE] = [0; PIECE]
+    while true {
+        local n = tlsRead(c, &buf[0], o.readSize as usize)
+        if n < 0 { failed(explain(c, n as i32).asStr()) }
+        if n == 0 {
+            if !c.closedByPeer { failed("the connection ended without close_notify") }
+            return
+        }
+        for i in 0..n as usize { buf[i] = buf[i] ^ 0xff }
+        if !tlsWrite(c, &buf[0], n as usize) { failed("write failed") }
+    }
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local args = fromArgv(argc, argv)
+    if args.length() == 2 && args.get(1).equals("-is-handshaker-supported") {
+        println("No")
+        return 0
+    }
+    local o = parse(&args)
+    local roots = RootStore()
+    if o.trust.length() > 0 { roots.addPem(fsReadAllString(o.trust.cstr()).asStr()) }
+
+    local own = Vec<*TlsCredentials>()
+    for path, i in o.certs {
+        local one = new TlsCredentials { }
+        // The runner also tries keys the package does not sign with (Ed25519, P-521, ML-DSA).
+        if tlsLoadCredentials(one, path.cstr(), o.keys.get(i).cstr()) != TLS_OK { unimplemented("this kind of key") }
+        own.push(one)
+    }
+
+    local fd = dial(&o)
+    local wire = Wire(fd)
+    local c: TlsConn = TlsConn { }
+    local r: i32 = TLS_OK
+    if o.server {
+        local cfg = TlsServerConfig()
+        cfg.minVersion = o.minVersion as u16
+        cfg.maxVersion = o.maxVersion as u16
+        for one in own { cfg.credentials.push(*one) }
+        for p in o.protocols { cfg.protocols.push(p.clone()) }
+        if o.askClient { cfg.clientRoots = &roots }
+        cfg.clientRequired = o.requireClient
+        r = tlsServerOverWith(&c, &wire, &cfg)
+    } else {
+        local cfg = TlsClientConfig()
+        cfg.minVersion = o.minVersion as u16
+        cfg.maxVersion = o.maxVersion as u16
+        cfg.roots = &roots
+        if !own.isEmpty() { cfg.credentials = *own.get(0) }
+        for p in o.protocols { cfg.protocols.push(p.clone()) }
+        r = tlsClientOverWith(&c, &wire, "test", &cfg)
+    }
+    if r != TLS_OK { failed(explain(&c, r).asStr()) }
+    check(&c, &o)
+    talk(&c, &o)
+    tlsClose(&c)
+    sysClose(fd)
+    return 0
+}
