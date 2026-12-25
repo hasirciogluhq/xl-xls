@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/hasirciogluhq/xl-xls/compare/v0.1.0...v0.1.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **x509:** refuse unknown critical extensions, client-only certificates and names a CA may not sign ([dbd5509](https://github.com/hasirciogluhq/xl-xls/commit/dbd55093317a695775b62c7d2a4296fbe1ec2942))
+
 ## 0.1.0 (2026-12-25)
 
 
