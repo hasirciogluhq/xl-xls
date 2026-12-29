@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/hasirciogluhq/xl-xls/compare/v0.4.0...v0.4.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** publish release tags to the package index ([3f680cb](https://github.com/hasirciogluhq/xl-xls/commit/3f680cb038b3cf7a03e41153e579dd341e9ef2f9))
+
 ## [0.4.0](https://github.com/hasirciogluhq/xl-xls/compare/v0.3.0...v0.4.0) (2026-12-25)
 
 
